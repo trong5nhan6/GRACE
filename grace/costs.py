@@ -4,7 +4,13 @@ estimated for all units at once with k random projections (Hutchinson / JL):
    E_v[(v^T J Δ)^2] = ||J Δ||^2,  v ~ N(0, I).
 Cost: 1 forward + k backward per batch, independent of the number of units.
 Vectorised per site: all units of a site are equal-size contiguous channel slices.
+
+fill_u:  'zero'  -> 0                                   (plain masking; = label-free Fisher of the mask)
+         'mean'  -> calibration mean mu_u               (mean ablation / bias compensation)
+         'ridge' -> mu_u + (a_K - mu_K) Theta_u          (leave-unit-out ridge prediction from the
+                                                          channels of its site that are still kept)
 """
+import numpy as np
 import torch
 from .units import embed
 
@@ -45,12 +51,60 @@ def jl_costs(space, loader, device, delta_fn, k=16, seed=0, amp=None, U=None):
             grads = torch.autograd.grad((v * f).sum(), acts, retain_graph=j < k - 1)
             sq += project_sites(space, deltas, dict(zip(keys, grads)), U) ** 2
         out.append((sq / k).sqrt().double().cpu())
-        space.mode, space.acts = 'off', None
+        space.mode, space.acts = ('mask' if space.keep is not None else 'off'), None
     return torch.cat(out)
 
 
-def unit_costs(space, loader, device, k=32, seed=0, amp=None):
-    """Mean-ablation fill (no compensation)."""
+def unit_costs(space, loader, device, k=32, seed=0, amp=None, fill='mean', z_fixed=None):
+    """(N,U) first-order removal cost of every unit under the given fill.
+    If z_fixed is given, costs are linearised at the already-pruned (and compensated, current
+    statistics) model; already-removed units get cost 0."""
+    U = len(space.units)
+    zf = np.zeros(U) if z_fixed is None else np.asarray(z_fixed)
+    dev = next(space.model.parameters()).device
+    preds = {}
+    for (l, kd), uis in space.site_units.items():
+        key = (l, kd)
+        C = space.means[key].shape[1]
+        kept = torch.ones(C, dtype=torch.bool, device=dev)
+        for ui in uis:
+            if zf[ui] > 0.5:
+                u = space.units[ui]; kept[u.start:u.end] = False
+        lst = []
+        for ui in uis:
+            if zf[ui] > 0.5:
+                continue
+            u = space.units[ui]
+            Th, Kt = None, None
+            if fill == 'ridge':
+                Km = kept.clone(); Km[u.start:u.end] = False
+                Kt = Km.nonzero().squeeze(1)
+                if len(Kt):
+                    Th = space._theta(key, Kt, torch.arange(u.start, u.end, device=dev))
+            lst.append((u.start, u.end, Kt, Th))
+        preds[key] = lst
+
     def delta_fn(sp):
-        return {key: sp.means[key].to(a.dtype) - a.detach() for key, a in sp.acts.items()}
-    return jl_costs(space, loader, device, delta_fn, k=k, seed=seed, amp=amp)
+        out = {}
+        for key, a in sp.acts.items():
+            a = a.detach().float(); mu = sp.means[key]
+            d = torch.zeros_like(a)
+            for s0, s1, Kt, Th in preds.get(key, []):
+                if fill == 'zero':
+                    hat = torch.zeros_like(a[..., s0:s1])
+                elif Th is None:
+                    hat = mu[..., s0:s1]
+                else:
+                    hat = mu[..., s0:s1] + (a[..., Kt] - mu[..., Kt]) @ Th
+                d[..., s0:s1] = hat - a[..., s0:s1]
+            out[key] = d
+        return out
+
+    if zf.sum() > 0:
+        space.set_mask(zf, 'ridge' if fill == 'ridge' else fill)
+    else:
+        space.clear_mask()
+    W = jl_costs(space, loader, device, delta_fn, k=k, seed=seed, amp=amp)
+    space.clear_mask()
+    W[:, torch.as_tensor(zf > 0.5)] = 0
+    return W

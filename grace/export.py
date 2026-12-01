@@ -2,33 +2,60 @@
 ridge compensation into the consumer linear layer (proj / fc2):
    a_R = mu_R(pos) + (a_K - mu_K(pos)) Theta
    y   = a_K (W_K^T + Theta W_R^T) + [ (mu_R - mu_K Theta) W_R^T ](pos) + b
-The position-dependent constant becomes a small (N_tok x D) bias buffer."""
-import copy, inspect, textwrap, types
+The position-dependent constant becomes a small (N_tok x D) bias buffer.
+
+Other resolutions: the bias is calibrated per token position at the calibration resolution. When
+the model sees a different number of tokens, the prefix-token rows (cls/registers) are kept and
+the patch-grid rows are resized bicubically (like a positional embedding); if the grid is not
+square, the patch rows are replaced by their average. The statistical certificate only covers
+the calibration resolution."""
+import copy, inspect, math, textwrap, types
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 
-class PosBiasLinear(nn.Module):
-    def __init__(self, weight, bias, pos_bias):
+class _PosBias(nn.Module):
+    def __init__(self, pos_bias, n_prefix):
         super().__init__()
+        self.register_buffer('pos_bias', pos_bias)
+        self.n_prefix = int(n_prefix)
+        self._cache = {}
+
+    def pos(self, N):
+        P = self.pos_bias
+        if N == P.shape[0]:
+            return P
+        key = (N, P.device, P.dtype)
+        if key not in self._cache:
+            npf = self.n_prefix
+            g0, g1 = math.isqrt(P.shape[0] - npf), math.isqrt(N - npf)
+            pre, patch = P[:npf], P[npf:]
+            if g0 * g0 == P.shape[0] - npf and g1 * g1 == N - npf:
+                grid = patch.T.reshape(1, -1, g0, g0).float()
+                patch = F.interpolate(grid, size=(g1, g1), mode='bicubic', align_corners=False)
+                patch = patch.reshape(-1, g1 * g1).T.to(P.dtype)
+            else:
+                patch = patch.mean(0, keepdim=True).expand(N - npf, -1)
+            self._cache[key] = torch.cat([pre, patch])
+        return self._cache[key]
+
+
+class PosBiasLinear(_PosBias):
+    def __init__(self, weight, bias, pos_bias, n_prefix=1):
+        super().__init__(pos_bias, n_prefix)
         self.weight = nn.Parameter(weight)
         self.bias = nn.Parameter(bias) if bias is not None else None
-        self.register_buffer('pos_bias', pos_bias)
 
     def forward(self, x):
         y = F.linear(x, self.weight, self.bias) if self.weight.shape[1] > 0 else 0
-        return y + self.pos_bias
+        return y + self.pos(x.shape[1])
 
 
-class ConstOut(nn.Module):
+class ConstOut(_PosBias):
     """A sublayer whose every unit was removed: outputs its (position-wise) mean contribution."""
-    def __init__(self, pos_bias):
-        super().__init__()
-        self.register_buffer('pos_bias', pos_bias)
-
     def forward(self, x, *a, **k):
-        return self.pos_bias.expand(x.shape[0], -1, -1)
+        return self.pos(x.shape[1]).expand(x.shape[0], -1, -1)
 
 
 @torch.no_grad()
@@ -76,9 +103,7 @@ def export_pruned(space, z):
     R_, K_ = dict(space._R), dict(space._K)
     space.clear_mask()
     m = copy.deepcopy(space.model)
-    for h in getattr(space, '_handles', []):
-        pass
-    m._forward_pre_hooks.clear()
+    npf = getattr(m, 'num_prefix_tokens', 1)
     for mod in m.modules():
         mod._forward_pre_hooks.clear()
     for l, blk in enumerate(m.blocks):
@@ -88,7 +113,7 @@ def export_pruned(space, z):
         if len(R):
             Wn, b, pos = fold(space, key, att.proj, R, K)
             if len(K) == 0:
-                blk.attn = ConstOut(pos + (b if b is not None else 0))
+                blk.attn = ConstOut(pos + (b if b is not None else 0), npf)
             else:
                 kept_heads = sorted({int(c) // d for c in K.tolist()})
                 one = torch.cat([torch.arange(h * d, (h + 1) * d) for h in kept_heads])
@@ -104,16 +129,16 @@ def export_pruned(space, z):
                     _eva_forward_any_heads(att)
                 att.num_heads = len(kept_heads)
                 if hasattr(att, 'attn_dim'): att.attn_dim = len(kept_heads) * d
-                att.proj = PosBiasLinear(Wn.clone(), None if b is None else b.clone(), pos.clone())
+                att.proj = PosBiasLinear(Wn.clone(), None if b is None else b.clone(), pos.clone(), npf)
         # ---------------- mlp
         key = (l, 'mlp'); R, K = R_[key], K_[key]
         if len(R):
             Wn, b, pos = fold(space, key, blk.mlp.fc2, R, K)
             if len(K) == 0:
-                blk.mlp = ConstOut(pos + (b if b is not None else 0))
+                blk.mlp = ConstOut(pos + (b if b is not None else 0), npf)
             else:
                 fc1 = blk.mlp.fc1; hid = blk.mlp.fc2.in_features
                 rows = K if fc1.out_features == hid else torch.cat([K, K + hid])   # fused SwiGLU: both halves
                 blk.mlp.fc1 = _slice_rows(fc1, rows)
-                blk.mlp.fc2 = PosBiasLinear(Wn.clone(), None if b is None else b.clone(), pos.clone())
+                blk.mlp.fc2 = PosBiasLinear(Wn.clone(), None if b is None else b.clone(), pos.clone(), npf)
     return m.eval()

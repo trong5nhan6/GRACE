@@ -3,23 +3,31 @@
   python scripts/run_grace.py --model vit_small_patch16_dinov3.lvd1689m --dataset cub \
       --data_root /kaggle/working/data/cub --out_root /kaggle/working/outputs
 
+Splits of the evaluation images (disjoint, random):
+  A  calibration (unlabelled): statistics, costs, selection, k-means prototypes
+  G  retrieval gallery, fixed before the certificate (decisions = nearest gallery item)
+  B  certification queries (Learn-then-Test)
+  C  report queries (held-out numbers; labels used ONLY for R@1)
+
 Outputs in <out_root>/<dataset>/<model>/ :
   log.txt          human-readable log
-  results.json     all numbers (tightness, baselines at each budget, path curve, LTT, export/speed)
-  curve.csv        GRACE path: removed params vs agreement / R@1 / drift on split C (+ baselines)
+  results.json     all numbers (tightness, baselines at each budget, path curve, LTT, coverage, export)
+  curve.csv        GRACE path: removed params vs agreement / R@1 / drift on split C (+ every method)
   fig_tradeoff.png agreement & R@1 vs removed params, all methods
   path_masks.npy   nested removal masks of the GRACE path (one row per stage; 1 = unit removed)
   units.json       unit list (layer, kind, index, params) to read the masks
   W_ridge_A.npy    compensation-aware first-order costs on split A (N_A x U)
-  splits.npz       image indices of splits A/B/C
+  splits.npz       image indices of splits A/G/B/C
 """
 import argparse, json, os, sys, time
-import numpy as np, torch, torch.nn.functional as F, timm
+import numpy as np, torch, timm
+import torch.nn.functional as F
 from scipy.stats import spearmanr
 from sklearn.cluster import KMeans
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
-from grace import (UnitSpace2, unit_costs, unit_costs2, solve_budget, corp_like, random_units,
-                   ltt_fixed_sequence, export_pruned, embed)
+from grace import (UnitSpace2, unit_costs, solve_budget, random_units, decision_slack, margin_weights,
+                   corp_like, flap_like, kwon_like, ziplm_like, ziplm_orders,
+                   nearest, recall_at_1, ltt_fixed_sequence, coverage_experiment, export_pruned, embed)
 from grace.data import load_cache, Batches
 
 ap = argparse.ArgumentParser()
@@ -29,14 +37,23 @@ ap.add_argument('--data_root', required=True)
 ap.add_argument('--out_root', default='outputs')
 ap.add_argument('--cache_dir', default='/tmp/cache')
 ap.add_argument('--n_A', type=int, default=1000, help='unlabelled calibration images for selection')
+ap.add_argument('--n_G', type=int, default=1000, help='retrieval gallery images')
+ap.add_argument('--gallery', default='compressed', choices=['compressed', 'full'],
+                help='gallery indexed with the compressed model (symmetric) or kept at the full model')
+ap.add_argument('--objective', default='both', choices=['both', 'proto', 'retrieval'],
+                help='which decision margins weight the selection objective')
+ap.add_argument('--cvar_alpha', type=float, default=0.0, help='>0: minimise CVaR of the per-image load instead of the mean')
 ap.add_argument('--groups', type=int, default=16, help='MLP neuron groups per layer')
 ap.add_argument('--k', type=int, default=16, help='random Jacobian projections')
 ap.add_argument('--bs', type=int, default=256, help='eval batch size')
-ap.add_argument('--cost_bs', type=int, default=32, help='batch size for the backward passes')
+ap.add_argument('--cost_bs', type=int, default=32, help='batch size for backward passes and statistics')
 ap.add_argument('--step', type=float, default=0.05, help='fraction of params removed per re-linearisation stage')
+ap.add_argument('--recal_iters', type=int, default=1, help='statistics re-calibration passes per stage (0 = off)')
+ap.add_argument('--ablate_no_recal', type=int, default=1, help='also run the path without re-calibration (ablation)')
 ap.add_argument('--budgets', default='0.3,0.45,0.6,0.7')
 ap.add_argument('--alphas', default='0.05,0.1')
 ap.add_argument('--delta', type=float, default=0.1)
+ap.add_argument('--cov_trials', type=int, default=200, help='random re-splits for the empirical coverage check')
 ap.add_argument('--workers', type=int, default=2)
 ap.add_argument('--save_model', type=int, default=0, help='save the exported pruned model of each budget (.pt)')
 ap.add_argument('--pretrained', type=int, default=1)
@@ -52,8 +69,9 @@ if os.path.exists(os.path.join(OUT, 'results.json')):
 dev = 'cuda' if torch.cuda.is_available() else 'cpu'
 torch.manual_seed(0); np.random.seed(0)
 torch.backends.cuda.matmul.allow_tf32 = True; torch.backends.cudnn.benchmark = True
-BUDGETS = [float(b) for b in args.budgets.split(',')]
+BUDGETS = sorted(float(b) for b in args.budgets.split(','))
 ALPHAS = [float(a) for a in args.alphas.split(',')]
+GAL_C = args.gallery == 'compressed'
 logf = open(os.path.join(OUT, 'log.txt'), 'a')
 T0 = time.time()
 def say(*a):
@@ -63,22 +81,24 @@ def say(*a):
 
 amp = (lambda: torch.autocast('cuda', dtype=torch.float16)) if dev == 'cuda' else (lambda: torch.autocast('cpu', enabled=False))
 
-# ------------------------------------------------------------------ model + cached data
+# ------------------------------------------------------------------ model + cached data + splits
 kw = dict(img_size=args.img_size) if args.img_size else {}
 model = timm.create_model(args.model, pretrained=bool(args.pretrained), num_classes=0, **kw).to(dev).eval()
 cache, cfg = load_cache(args.data_root, model, args.cache_dir, workers=args.workers, log=say)
 X8, LAB = cache['x'], cache['y']
-N = len(LAB)
-perm = np.random.default_rng(0).permutation(N)
+perm = np.random.default_rng(0).permutation(len(LAB))
 if args.max_imgs:
     perm = perm[:args.max_imgs]
-nA = min(args.n_A, len(perm) // 3)
-SPL = dict(A=perm[:nA], B=perm[nA:][:(len(perm) - nA) // 2], C=perm[nA:][(len(perm) - nA) // 2:])
+nA, nG = min(args.n_A, len(perm) // 4), min(args.n_G, len(perm) // 4)
+rest = perm[nA + nG:]
+SPL = dict(A=perm[:nA], G=perm[nA:nA + nG], B=rest[:len(rest) // 2], C=rest[len(rest) // 2:])
 np.savez(os.path.join(OUT, 'splits.npz'), **SPL)
 Y = {s: LAB[torch.as_tensor(i)] for s, i in SPL.items()}
-say(f'{args.model} on {args.dataset}: eval classes {len(cache["classes"]) - len(cache["classes"])//2}, '
-    f'images A {len(SPL["A"])} (calibration, unlabelled) B {len(SPL["B"])} (certificate) C {len(SPL["C"])} (report) | gpu {dev}')
+n_eval_cls = len(cache['classes']) - len(cache['classes']) // 2
+say(f'{args.model} on {args.dataset}: eval classes {n_eval_cls}, images A {nA} (calibration) G {nG} (gallery, '
+    f'{args.gallery}) B {len(SPL["B"])} (certificate) C {len(SPL["C"])} (report) | gpu {dev}')
 xl = lambda s, bs=args.bs: Batches(X8, SPL[s], bs, cfg, dev)
+xa = lambda: Batches(X8, SPL['A'], args.cost_bs, cfg, dev)
 
 sp = UnitSpace2(model, n_mlp_groups=args.groups)
 P = sp.params.numpy(); U = len(P); TOT = sp.total_params
@@ -86,103 +106,93 @@ json.dump([dict(layer=u.layer, kind=u.kind, idx=u.idx, params=u.params) for u in
 say(f'units {U} (heads {sum(u.kind=="head" for u in sp.units)}, mlp groups {sum(u.kind=="mlp" for u in sp.units)}), '
     f'params {TOT/1e6:.2f}M, removable {P.sum()/1e6:.2f}M')
 with torch.no_grad(), amp():
-    sp.record_stats(xl('A'), dev)
+    sp.record_stats(xa(), dev)
+STATS0 = sp.get_stats()
 say('calibration statistics done')
 
-def emb(s, z=None, fill='ridge'):
+def emb(s, z=None, fill='ridge', scales=None):
     with amp():
-        return sp.embed_all(xl(s), dev, z=z, fill=fill).float()
-E = {s: emb(s) for s in 'ABC'}
+        return sp.embed_all(xl(s), dev, z=z, fill=fill, scales=scales).float()
+E = {s: emb(s) for s in 'AGBC'}
 
-# label-free decisions: retrieval top-1 identity, nearest k-means prototype (pseudo-classes)
-K = max(2, len(cache['classes']) - len(cache['classes']) // 2)
+# ------------------------------------------------------------------ label-free decisions
+K = max(2, n_eval_cls)
 protos = F.normalize(torch.tensor(KMeans(K, n_init=4, random_state=0).fit(E['A'].numpy()).cluster_centers_,
                                   dtype=torch.float32), dim=1)
-dec_p = lambda Ex: (Ex @ protos.T).argmax(1)
-def dec_r(Ex):
-    S = Ex @ Ex.T; S.fill_diagonal_(-2); return S.argmax(1)
-def metrics(s, Ec):
-    return dict(r_agree=(dec_r(Ec) == dec_r(E[s])).float().mean().item(),
-                p_agree=(dec_p(Ec) == dec_p(E[s])).float().mean().item(),
-                R1=(Y[s][dec_r(Ec)] == Y[s]).float().mean().item(),
-                drift=(Ec - E[s]).norm(dim=1).mean().item())
-FULL = {s: metrics(s, E[s]) for s in 'BC'}
-say(f'full model R@1: B {FULL["B"]["R1"]:.4f}  C {FULL["C"]["R1"]:.4f}')
-t2 = (E['A'] @ protos.T).topk(2, 1).values
-tau = ((t2[:, 0] - t2[:, 1]) / 2).numpy()
-wmargin = 1 / np.maximum(tau, np.quantile(tau, 0.1)) ** 2
+DEC0 = {s: dict(r=nearest(E[s], E['G']), p=nearest(E[s], protos)) for s in 'BC'}
 
-# ------------------------------------------------------------------ costs
-xa = lambda: Batches(X8, SPL['A'], args.cost_bs, cfg, dev)
-t0 = time.time(); W_mean = unit_costs(sp, xa(), dev, k=args.k, amp=amp).numpy(); say(f'costs, mean fill: {time.time()-t0:.0f}s')
-t0 = time.time(); W_rdg = unit_costs2(sp, xa(), dev, k=args.k, fill='ridge', amp=amp).numpy(); say(f'costs, ridge fill: {time.time()-t0:.0f}s')
+def evaluate(z, fill='ridge', scales=None, sets='C'):
+    """metrics on C (+ per-image 0/1 losses on every split in `sets`) of the masked model."""
+    EG = emb('G', z, fill, scales) if (GAL_C and z is not None) else E['G']
+    out, loss = {}, {}
+    for s in sets:
+        Ec = emb(s, z, fill, scales)
+        lr = (nearest(Ec, EG) != DEC0[s]['r']); lp = (nearest(Ec, protos) != DEC0[s]['p'])
+        loss[s] = dict(retrieval=lr.numpy().astype(np.int8), prototype=lp.numpy().astype(np.int8))
+        if s == 'C':
+            out = dict(r_agree=1 - lr.float().mean().item(), p_agree=1 - lp.float().mean().item(),
+                       R1=recall_at_1(Ec, Y['C']), drift=(Ec - E['C']).norm(dim=1).mean().item())
+    if z is not None:
+        out['removed'] = float(P @ z / TOT)
+    return out, loss
+
+FULL, _ = evaluate(None)
+say(f'full model R@1 (C, leave-one-out) {FULL["R1"]:.4f}')
+tau = decision_slack(E['A'], protos, E['G'], gallery_compressed=GAL_C, objective=args.objective)
+wmargin = margin_weights(tau)
+cvar = args.cvar_alpha or None
+
+# ------------------------------------------------------------------ costs (full model, statistics of the full model)
+t0 = time.time(); W_zero = unit_costs(sp, xa(), dev, k=args.k, amp=amp, fill='zero').numpy(); say(f'costs, zero fill: {time.time()-t0:.0f}s')
+t0 = time.time(); W_mean = unit_costs(sp, xa(), dev, k=args.k, amp=amp, fill='mean').numpy(); say(f'costs, mean fill: {time.time()-t0:.0f}s')
+t0 = time.time(); W_rdg = unit_costs(sp, xa(), dev, k=args.k, amp=amp, fill='ridge').numpy(); say(f'costs, ridge fill: {time.time()-t0:.0f}s')
 np.save(os.path.join(OUT, 'W_ridge_A.npy'), W_rdg.astype(np.float32))
 
+# cost-model tightness: which aggregation of per-unit costs predicts the true drift?
 rng = np.random.default_rng(1); tight = []
 for size in [max(1, U // 16), U // 8, U // 4]:
     z = np.zeros(U); z[rng.choice(U, size, replace=False)] = 1
-    d = (emb('A', z) - E['A']).norm(dim=1).numpy(); p = np.sqrt((W_rdg ** 2) @ z)
-    tight.append(dict(units=int(size), spearman=float(spearmanr(p, d).correlation),
-                      median_true_over_pred=float(np.median(d / np.maximum(p, 1e-9)))))
-    say(f'  cost-model tightness, {size} random units: spearman {tight[-1]["spearman"]:.3f}, '
-        f'median true/pred drift {tight[-1]["median_true_over_pred"]:.3f}')
+    d = (emb('A', z) - E['A']).norm(dim=1).numpy()
+    p_ss, p_lin = np.sqrt((W_rdg ** 2) @ z), W_rdg @ z
+    tight.append(dict(units=int(size),
+                      spearman=float(spearmanr(p_ss, d).correlation),
+                      median_true_over_pred=float(np.median(d / np.maximum(p_ss, 1e-9))),
+                      spearman_linear=float(spearmanr(p_lin, d).correlation),
+                      median_true_over_pred_linear=float(np.median(d / np.maximum(p_lin, 1e-9)))))
+    say(f'  cost-model tightness, {size} random units: sum-of-squares spearman {tight[-1]["spearman"]:.3f} '
+        f'true/pred {tight[-1]["median_true_over_pred"]:.3f} | linear spearman {tight[-1]["spearman_linear"]:.3f} '
+        f'true/pred {tight[-1]["median_true_over_pred_linear"]:.3f}')
 
-# ------------------------------------------------------------------ GRACE: iterative path
-t0 = time.time(); path, z, W_s, done = [], np.zeros(U), W_rdg, 0.0
-while done < max(BUDGETS) * TOT - 1:
-    target = min(max(BUDGETS), done / TOT + args.step) * TOT
-    if done > 0:
-        W_s = unit_costs2(sp, xa(), dev, k=args.k, fill='ridge', z_fixed=z, amp=amp).numpy()
-    z, info = solve_budget(W_s ** 2, P, target, weights=wmargin, fixed=z)
-    done = P @ z; path.append(z.copy())
-    say(f'  GRACE stage {len(path)}: removed {100*done/TOT:.1f}% params')
-T_GRACE = time.time() - t0
-np.save(os.path.join(OUT, 'path_masks.npy'), np.array(path, dtype=np.int8))
-say(f'GRACE path: {len(path)} stages in {T_GRACE:.0f}s')
+R = dict(args=vars(args), model=args.model, dataset=args.dataset, total_params=TOT, full=dict(C=FULL),
+         splits={s: len(i) for s, i in SPL.items()}, tightness=tight, budgets={str(b): {} for b in BUDGETS},
+         curve=[], ltt={}, coverage={}, export=[])
 
-R = dict(args=vars(args), model=args.model, dataset=args.dataset, total_params=TOT, full=FULL,
-         tightness=tight, time_grace_s=T_GRACE, budgets={}, curve=[], ltt={}, export=[])
+def report(b, name, m):
+    R['budgets'][str(b)][name] = m
+    say('  %-44s %7.1f%% %8.3f %8.3f %8.4f %7.3f' % (name, 100 * m['removed'], m['r_agree'], m['p_agree'], m['R1'], m['drift']))
 
-# curve of the nested path on C (and B for LTT)
-EB_path = []
-for z_ in path:
-    EB_path.append(emb('B', z_))
-    m = metrics('C', emb('C', z_)); m['removed'] = float(P @ z_ / TOT); R['curve'].append(m)
-
-# ------------------------------------------------------------------ baselines at equal budgets
+# ------------------------------------------------------------------ one-shot baselines (statistics of the full model)
+t0 = time.time(); ZORD = ziplm_orders(sp, P); say(f'ZipLM-like OBS orders: {time.time()-t0:.0f}s')
 for b in BUDGETS:
     budget = b * TOT
-    z_it = next(zz for zz in path if P @ zz >= budget - 1)
-    t0 = time.time()
-    cands = {'random (mean fill)': (random_units(P, budget, 1), 'mean'),
-             'global first-order (mean fill)': (solve_budget(W_mean ** 2, P, budget)[0], 'mean'),
-             'CORP-like (local, uniform, ridge)': (corp_like(sp, P, budget), 'ridge'),
-             'GRACE one-shot': (solve_budget(W_rdg ** 2, P, budget, weights=wmargin)[0], 'ridge'),
-             'GRACE': (z_it, 'ridge')}
-    say(f'=== remove {100*b:.0f}% params (selection {time.time()-t0:.0f}s) | full R@1(C) {FULL["C"]["R1"]:.4f}')
-    say('%-34s %8s %8s %8s %8s %7s' % ('method', 'removed', 'r_agree', 'p_agree', 'R@1', 'drift'))
-    R['budgets'][str(b)] = {}
-    for name, (zz, fill) in cands.items():
-        m = metrics('C', emb('C', zz, fill)); m['removed'] = float(P @ zz / TOT); R['budgets'][str(b)][name] = m
-        say('%-34s %7.1f%% %8.3f %8.3f %8.4f %7.3f' % (name, 100 * m['removed'], m['r_agree'], m['p_agree'], m['R1'], m['drift']))
+    say(f'=== remove {100*b:.0f}% params | full R@1(C) {FULL["R1"]:.4f}')
+    say('  %-44s %8s %8s %8s %8s %7s' % ('method', 'removed', 'r_agree', 'p_agree', 'R@1', 'drift'))
+    z_kw, sc_kw = kwon_like(sp, W_zero, P, budget)
+    cands = {
+        'Random (mean)': (random_units(P, budget, 1), 'mean', None),
+        'Random (ridge)': (random_units(P, budget, 1), 'ridge', None),
+        'Global-1st (mean)': (solve_budget(W_mean ** 2, P, budget)[0], 'mean', None),
+        'Global-1st (ridge, no margin)': (solve_budget(W_rdg ** 2, P, budget)[0], 'ridge', None),
+        'Kwon-like (Fisher + LS tuning)': (z_kw, 'scale', sc_kw),
+        'FLAP-like (fluctuation, mean)': (flap_like(sp, P, budget), 'mean', None),
+        'CORP-like (local uniform, ridge)': (corp_like(sp, P, budget), 'ridge', None),
+        'ZipLM-like (local OBS, global, ridge)': (ziplm_like(sp, P, budget, ZORD), 'ridge', None),
+        'GRACE one-shot': (solve_budget(W_rdg ** 2, P, budget, weights=wmargin, cvar_alpha=cvar)[0], 'ridge', None),
+    }
+    for name, (zz, fill, sc) in cands.items():
+        report(b, name, evaluate(zz, fill, sc)[0])
 
-# ------------------------------------------------------------------ Learn-then-Test certificate
-for task, dec in [('retrieval', dec_r), ('prototype', dec_p)]:
-    risks = [1 - (dec(EB) == dec(E['B'])).float().mean().item() for EB in EB_path]
-    for a in ALPHAS:
-        k = ltt_fixed_sequence(risks, len(SPL['B']), a, args.delta)
-        entry = dict(risks_B=risks, index=k)
-        if k >= 0:
-            mC = R['curve'][k]
-            entry.update(removed=mC['removed'], disagreement_C=1 - (mC['r_agree'] if task == 'retrieval' else mC['p_agree']),
-                         R1_C=mC['R1'])
-            say(f'LTT[{task}, alpha={a}, delta={args.delta}]: certified {100*mC["removed"]:.1f}% removed; '
-                f'held-out C disagreement {entry["disagreement_C"]:.3f} (<= {a}?), R@1 {mC["R1"]:.4f}')
-        else:
-            say(f'LTT[{task}, alpha={a}]: no level certified')
-        R['ltt'][f'{task}@{a}'] = entry
-
-# ------------------------------------------------------------------ physical export + speed
+# ------------------------------------------------------------------ GRACE path: re-linearise + re-calibrate
 @torch.no_grad()
 def speed(m, x, reps=20):
     with amp():
@@ -192,46 +202,115 @@ def speed(m, x, reps=20):
         for _ in range(reps): embed(m, x)
         if dev == 'cuda': torch.cuda.synchronize()
     return x.shape[0] * reps / (time.time() - t0)
-x = next(iter(xl('C', 128)))
-sp.clear_mask(); ips_full = speed(model, x)
+xs = next(iter(xl('C', 128)))
+sp.clear_mask(); IPS_FULL = speed(model, xs)
+
+grid = sorted(set(np.round(np.arange(args.step, max(BUDGETS) + 1e-9, args.step), 4).tolist()) | set(BUDGETS))
+
+def run_path(recal, evaluate_all):
+    """Nested path. Returns masks, per-stage metrics on C, per-stage losses on B and C."""
+    sp.set_stats(STATS0)
+    path, z, W_s, curve, losses = [], np.zeros(U), W_rdg, [], []
+    for i, frac in enumerate(grid):
+        if i > 0:
+            W_s = unit_costs(sp, xa(), dev, k=args.k, amp=amp, fill='ridge', z_fixed=z).numpy()
+        z, _ = solve_budget(W_s ** 2, P, frac * TOT, weights=wmargin, cvar_alpha=cvar, fixed=z)
+        if recal:
+            with amp():
+                sp.recalibrate(z, xa(), dev, iters=recal)
+        path.append(z.copy())
+        is_budget = any(abs(frac - b) < 1e-6 for b in BUDGETS)
+        if evaluate_all or is_budget:
+            m, loss = evaluate(z, 'ridge', sets='BC' if evaluate_all else 'C')
+            m['stage'], m['target'] = i, frac
+            curve.append(m); losses.append(loss)
+            say(f'  stage {i+1}/{len(grid)}: removed {100*m["removed"]:.1f}%  r_agree {m["r_agree"]:.3f}  '
+                f'p_agree {m["p_agree"]:.3f}  R@1 {m["R1"]:.4f}')
+        if evaluate_all and is_budget:            # export with THIS stage's statistics
+            pm = export_pruned(sp, z)
+            with torch.no_grad():
+                diff = (sp.embed_all([xs[:32]], dev, z=z, fill='ridge').float() - embed(pm, xs[:32]).float().cpu()).abs().max().item()
+            e = dict(budget=frac, params=int(sum(p.numel() for p in pm.parameters())), img_per_s=speed(pm, xs),
+                     img_per_s_full=IPS_FULL, max_abs_diff=diff)
+            e['speedup'] = e['img_per_s'] / IPS_FULL
+            R['export'].append(e)
+            say(f'  export {100*frac:.0f}%: {e["params"]/1e6:.2f}M params, {e["img_per_s"]:.0f} img/s vs {IPS_FULL:.0f} '
+                f'(x{e["speedup"]:.2f}), max |diff| vs masked model {diff:.1e}')
+            if args.save_model:
+                torch.save(pm.cpu(), os.path.join(OUT, f'pruned_{int(round(100*frac))}.pt'))
+            del pm
+            if dev == 'cuda':
+                torch.cuda.empty_cache()
+    return path, curve, losses
+
+say(f'GRACE path ({len(grid)} stages, re-calibration iters {args.recal_iters})')
+t0 = time.time(); path, curve, losses = run_path(args.recal_iters, True); R['time_grace_s'] = time.time() - t0
+np.save(os.path.join(OUT, 'path_masks.npy'), np.array(path, dtype=np.int8))
+R['curve'] = curve
+for m in curve:
+    for b in BUDGETS:
+        if abs(m['target'] - b) < 1e-6:
+            R['budgets'][str(b)]['GRACE'] = m
+if args.ablate_no_recal and args.recal_iters:
+    say('ablation: GRACE path WITHOUT re-calibration')
+    _, curve_nr, _ = run_path(0, False)
+    for m in curve_nr:
+        for b in BUDGETS:
+            if abs(m['target'] - b) < 1e-6:
+                R['budgets'][str(b)]['GRACE w/o re-calibration'] = m
+sp.set_stats(STATS0)
+
+say('=== summary at equal budgets (split C)')
 for b in BUDGETS:
-    zz = next(z_ for z_ in path if P @ z_ >= b * TOT - 1)
-    pm = export_pruned(sp, zz)
-    with torch.no_grad():
-        diff = (sp.embed_all([x[:32]], dev, z=zz, fill='ridge').float() - embed(pm, x[:32]).float().cpu()).abs().max().item()
-    e = dict(budget=b, params=int(sum(p.numel() for p in pm.parameters())), img_per_s=speed(pm, x),
-             img_per_s_full=ips_full, max_abs_diff=diff)
-    e['speedup'] = e['img_per_s'] / ips_full
-    R['export'].append(e)
-    say(f'export {100*b:.0f}%: {e["params"]/1e6:.2f}M params, {e["img_per_s"]:.0f} img/s vs {ips_full:.0f} '
-        f'(x{e["speedup"]:.2f}), max |diff| vs masked model {diff:.1e}')
-    if args.save_model:
-        torch.save(pm.cpu(), os.path.join(OUT, f'pruned_{int(100*b)}.pt'))
-    del pm
-if dev == 'cuda':
-    torch.cuda.empty_cache()
+    say(f'--- {100*b:.0f}% removed')
+    for name, m in R['budgets'][str(b)].items():
+        say('  %-44s %7.1f%% %8.3f %8.3f %8.4f %7.3f' % (name, 100 * m['removed'], m['r_agree'], m['p_agree'], m['R1'], m['drift']))
+
+# ------------------------------------------------------------------ Learn-then-Test certificate + coverage
+nB = len(SPL['B'])
+for task in ['retrieval', 'prototype']:
+    LB = np.stack([l['B'][task] for l in losses], 1)          # (nB, stages)
+    LC = np.stack([l['C'][task] for l in losses], 1)
+    risks = LB.mean(0).tolist()
+    for a in ALPHAS:
+        k = ltt_fixed_sequence(risks, nB, a, args.delta)
+        entry = dict(risks_B=risks, index=k)
+        if k >= 0:
+            mC = curve[k]
+            entry.update(removed=mC['removed'], disagreement_C=float(LC[:, k].mean()), R1_C=mC['R1'])
+            say(f'LTT[{task}, alpha={a}, delta={args.delta}]: certified {100*mC["removed"]:.1f}% removed; '
+                f'held-out C disagreement {entry["disagreement_C"]:.3f} (<= {a}?), R@1 {mC["R1"]:.4f}')
+        else:
+            say(f'LTT[{task}, alpha={a}]: no level certified')
+        R['ltt'][f'{task}@{a}'] = entry
+        cov = coverage_experiment(np.concatenate([LB, LC]), a, args.delta, trials=args.cov_trials)
+        cov['mean_removed'] = float(np.mean([curve[k]['removed'] if k >= 0 else 0.0 for k in cov['chosen']]))
+        R['coverage'][f'{task}@{a}'] = cov
+        say(f'  coverage over {cov["trials"]} random re-splits of B+C: violation rate {cov["violation_rate"]:.3f} '
+            f'(target <= {args.delta}), none certified {cov["none_rate"]:.2f}, mean removed {100*cov["mean_removed"]:.1f}%')
 
 # ------------------------------------------------------------------ files
 with open(os.path.join(OUT, 'curve.csv'), 'w') as f:
     f.write('method,removed,r_agree,p_agree,R1,drift\n')
-    for m in R['curve']:
+    for m in curve:
         f.write(f'GRACE path,{m["removed"]:.4f},{m["r_agree"]:.4f},{m["p_agree"]:.4f},{m["R1"]:.4f},{m["drift"]:.4f}\n')
     for b, d in R['budgets'].items():
         for name, m in d.items():
             f.write(f'{name},{m["removed"]:.4f},{m["r_agree"]:.4f},{m["p_agree"]:.4f},{m["R1"]:.4f},{m["drift"]:.4f}\n')
 try:
     import matplotlib; matplotlib.use('Agg'); import matplotlib.pyplot as plt
-    fig, ax = plt.subplots(1, 3, figsize=(15, 4))
-    for i, (key, lab) in enumerate([('r_agree', 'retrieval top-1 agreement'), ('p_agree', 'prototype agreement'), ('R1', 'R@1 (labels, report only)')]):
-        xs = [100 * m['removed'] for m in R['curve']]
-        ax[i].plot(xs, [m[key] for m in R['curve']], 'o-', label='GRACE (path)', lw=2)
-        for name in ['random (mean fill)', 'global first-order (mean fill)', 'CORP-like (local, uniform, ridge)', 'GRACE one-shot']:
-            pts = [(100 * R['budgets'][b][name]['removed'], R['budgets'][b][name][key]) for b in R['budgets']]
-            ax[i].plot(*zip(*pts), 's--', label=name, alpha=.8)
+    fig, ax = plt.subplots(1, 3, figsize=(16, 4.4))
+    names = [n for n in R['budgets'][str(BUDGETS[0])] if n != 'GRACE']
+    for i, (key, lab) in enumerate([('r_agree', 'retrieval agreement (fixed gallery)'), ('p_agree', 'prototype agreement'),
+                                    ('R1', 'R@1 (labels, report only)')]):
+        ax[i].plot([100 * m['removed'] for m in curve], [m[key] for m in curve], 'o-', label='GRACE (path)', lw=2.2, color='k')
+        for name in names:
+            pts = [(100 * R['budgets'][b][name]['removed'], R['budgets'][b][name][key]) for b in R['budgets'] if name in R['budgets'][b]]
+            ax[i].plot(*zip(*pts), 's--', label=name, alpha=.8, ms=4)
         if key == 'R1':
-            ax[i].axhline(FULL['C']['R1'], color='k', ls=':', label='full model')
+            ax[i].axhline(FULL['R1'], color='k', ls=':', label='full model')
         ax[i].set_xlabel('% parameters removed'); ax[i].set_title(lab); ax[i].grid(alpha=.3)
-    ax[0].legend(fontsize=8)
+    ax[0].legend(fontsize=7)
     fig.suptitle(f'{args.model} on {args.dataset}'); fig.tight_layout()
     fig.savefig(os.path.join(OUT, 'fig_tradeoff.png'), dpi=130)
 except Exception as ex:
