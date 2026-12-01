@@ -6,20 +6,16 @@ Finished runs (results.json present) are skipped, so the notebook can simply be 
 """
 import argparse, os, subprocess, sys, time
 
-MODELS = {   # short name -> (timm name, extra args tuned for a 16 GB T4)
-    'dinov3_s': ('vit_small_patch16_dinov3.lvd1689m', ['--k', '16', '--cost_bs', '64', '--bs', '512']),
-    'dinov3_b': ('vit_base_patch16_dinov3.lvd1689m', ['--k', '8', '--cost_bs', '32', '--bs', '256']),
-    'clip_b': ('vit_base_patch16_clip_224.openai', ['--k', '8', '--cost_bs', '32', '--bs', '256']),
-    'siglip2_b': ('vit_base_patch16_siglip_224.v2_webli', ['--k', '8', '--cost_bs', '32', '--bs', '256']),
-}
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+from grace.zoo import MODELS, DEFAULT_MODELS, DATASETS
 
 ap = argparse.ArgumentParser()
 ap.add_argument('--gpus', default='0,1')
 ap.add_argument('--data_base', default='/tmp/data')
 ap.add_argument('--out_root', default='/kaggle/working/outputs')
 ap.add_argument('--cache_dir', default='/tmp/cache')
-ap.add_argument('--datasets', default='cub,cars,pets,flowers,aircraft')
-ap.add_argument('--models', default='dinov3_s,dinov3_b,clip_b,siglip2_b')
+ap.add_argument('--datasets', default=DATASETS)
+ap.add_argument('--models', default=DEFAULT_MODELS)
 ap.add_argument('--extra', default='', help='extra args passed to every run, e.g. "--budgets 0.3,0.5"')
 a = ap.parse_args()
 
@@ -27,9 +23,10 @@ here = os.path.dirname(os.path.abspath(__file__))
 gpus = a.gpus.split(',')
 ds = [d for d in a.datasets.split(',') if d]
 jobs = []
-for m in a.models.split(','):                 # model-major, datasets interleaved -> the 2 GPUs rarely
-    for d in ds:                              # build the same image cache at the same time
-        name, extra = MODELS[m]
+for d in ds:                                  # dataset-major: the main datasets (cub, cars) finish first,
+    for m in a.models.split(','):             # so a run cut by the 12 h limit already gives complete tables
+        name, common, grace_only = MODELS[m]
+        extra = common + grace_only
         out = os.path.join(a.out_root, d, name.replace('/', '_'), 'results.json')
         if os.path.exists(out):
             print('skip (done):', d, m); continue

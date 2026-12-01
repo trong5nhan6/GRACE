@@ -42,48 +42,70 @@ grace/data.py     cache ảnh uint8 trong RAM, chuẩn hóa trên GPU
 scripts/prepare_data.py   archive gốc -> ImageFolder (symlink)
 scripts/run_grace.py      1 run = 1 (model, dataset)
 scripts/run_queue.py      chạy mọi cặp, mỗi GPU một job song song, có resume
-scripts/summarize.py      gộp mọi run -> summary.md / summary.csv / summary_tradeoff.png
-notebooks/kaggle_grace.ipynb  notebook Kaggle 2×T4
+scripts/summarize.py      gộp mọi run (GRACE + SOTA) -> summary.md / summary.csv / summary_tradeoff.png
+grace/evalkit.py          giao thức đánh giá dùng chung (split, prototype, R@1, 20-NN, agreement)
+grace/zoo.py              danh sách model dùng chung cho mọi hàng đợi
+sota/run_sota.py          chạy SnapViT / VBP / ToMe bằng code gốc trên cùng giao thức
+sota/run_sota_queue.py    hàng đợi SOTA, mỗi GPU một job, có resume
+notebooks/kaggle_grace.ipynb  notebook Kaggle 2×T4: GRACE
+notebooks/kaggle_sota.ipynb   notebook Kaggle 2×T4: SOTA bằng code gốc
 poc/              thí nghiệm CPU (toy ViT trên sklearn digits) và log kết quả (vòng 1)
 ```
 
-## Dataset cần chuẩn bị
-Upload mỗi dataset thành **một thư mục Google Drive** (chia sẻ "anyone with the link") chứa đúng file gốc dưới đây. Sau đó dán link thư mục vào ô `DRIVE` trong notebook.
+## Bài toán và giao thức đánh giá
+GRACE nén **encoder ảnh** (đầu ra là embedding). Mọi phương pháp, kể cả SOTA, được chấm theo cùng một giao thức (`grace/evalkit.py`) trên các lớp nửa sau của mỗi dataset (giao thức DML chuẩn):
+- **Retrieval** (tác vụ chính): R@1 leave-one-out trong split C, và độ giữ nguyên hàng xóm gần nhất trong gallery G (`r_agree`).
+- **Classification**: độ chính xác 20-NN (query C, gallery G có nhãn, giống giao thức k-NN của SnapViT/DINO), và độ giữ nguyên prototype k-means (`p_agree`).
+- **Chứng nhận** (chỉ GRACE): Learn-then-Test cho hai quyết định không nhãn ở trên.
 
-| tên | file cần có trong thư mục Drive | nguồn gốc | dung lượng | ảnh dùng (nửa sau số lớp) |
-|---|---|---|---|---|
-| `cub` | `CUB_200_2011.tgz` | data.caltech.edu (CUB-200-2011) | ~1.1 GB | 5,794 ảnh, lớp 101–200 |
-| `cars` | `car_ims.tgz` + `cars_annos.mat` | Stanford Cars (bản dùng trong DML) | ~1.9 GB | 8,131 ảnh, lớp 99–196 |
-| `pets` | `images.tar.gz` | Oxford-IIIT Pet (robots.ox.ac.uk/~vgg/data/pets) | ~0.8 GB | khoảng 3.6k ảnh, 19 lớp |
-| `flowers` | `102flowers.tgz` + `imagelabels.mat` | Oxford Flowers-102 (robots.ox.ac.uk/~vgg/data/flowers/102) | ~0.35 GB | khoảng 4k ảnh, 51 lớp |
-| `aircraft` | `fgvc-aircraft-2013b.tar.gz` | FGVC-Aircraft (robots.ox.ac.uk/~vgg/data/fgvc-aircraft) | ~2.6 GB | 5k ảnh, 50 lớp |
+## Dataset
+Toàn bộ 5 dataset nằm trong **một file nén** trên Google Drive (link trong notebook). Notebook tải về, giải nén và gọi `scripts/prepare_data.py --name all`. Script tự tìm 5 thư mục theo tên và tạo view ImageFolder bằng symlink. Nếu không tạo được symlink thì dùng hardlink, rồi đến copy (Windows). Thay vì Drive, có thể gắn thư mục `datasets/` làm Kaggle Dataset và đặt `KAGGLE_INPUT`; gdown với file ~9 GB đôi khi bị Google giới hạn lượt tải.
 
-- Không có bản `car_ims.tgz + cars_annos.mat`? Bất kỳ bản Stanford Cars dạng thư mục theo lớp (có `train/` và `test/`) cũng chạy được bằng `--name cars`. Khi đó thứ tự lớp sẽ theo tên thay vì theo id chuẩn.
-- Dataset khác dạng ImageFolder: dùng `--name imagefolder`.
-- Nên ưu tiên CUB và Cars (hai benchmark DML chuẩn). Ba bộ còn lại dùng để chứng minh tính tổng quát.
-
-## Model chạy
-| tên ngắn | timm | tham số | ghi chú |
+| tên | thư mục | định dạng nhận được | ảnh đánh giá (nửa sau số lớp) |
 |---|---|---|---|
-| `dinov3_s` | `vit_small_patch16_dinov3.lvd1689m` | 21M | DINOv3 ViT-S/16 (RoPE, register token) |
-| `dinov3_b` | `vit_base_patch16_dinov3.lvd1689m` | 86M | DINOv3 ViT-B/16 |
-| `clip_b` | `vit_base_patch16_clip_224.openai` | 86M | image tower CLIP ViT-B/16 |
-| `siglip2_b` | `vit_base_patch16_siglip_224.v2_webli` | 93M | image tower SigLIP2 ViT-B/16 (MAP pooling) |
+| `cub` | `CUB_200_2011` | `images/<lớp>/` | 5.794 ảnh, lớp 101–200 |
+| `cars` | `Cars196` | `anno_{train,test}.csv` + `car_data/{train,test}/<tên>/` (hoặc `car_ims` + `cars_annos.mat`) | 8.131 ảnh, lớp 99–196 (id chuẩn) |
+| `aircraft` | `FGVC Aircraft` | `data/variants.txt` + `images_variant_*.txt` | 5.000 ảnh, 50 lớp |
+| `pets` | `The Oxford-IIIT Pet Dataset` | `images/<Lớp>_<id>.jpg` | ~3,6k ảnh, 19 lớp |
+| `flowers` | `The Oxford Flowers 102` | `{train,valid,test}/<nhãn 1..102>/` (hoặc `102flowers` + `imagelabels.mat`) | ~3,6k ảnh, 51 lớp |
 
-Trọng số DINOv3 có thể yêu cầu chấp nhận license trên HuggingFace. Nếu vậy, thêm HF token vào Kaggle Secret tên `HF_TOKEN`.
+## Model (`grace/zoo.py`)
+| tên ngắn | timm | tham số | vai trò |
+|---|---|---|---|
+| `dinov3_b` | `vit_base_patch16_dinov3.lvd1689m` | 86M | chính (self-supervised, RoPE + register) |
+| `clip_b` | `vit_base_patch16_clip_224.openai` | 86M | chính (language-supervised) |
+| `siglip2_b` | `vit_base_patch16_siglip_224.v2_webli` | 93M | chính (language-supervised, MAP pooling) |
+| `dino_b` | `vit_base_patch16_224.dino` | 86M | backbone chính của bảng SnapViT: so sánh trực tiếp |
+| `dinov3_s` | `vit_small_patch16_dinov3.lvd1689m` | 21M | model nhỏ (ít dư thừa hơn) |
+| `dinov2_b` | `vit_base_patch14_reg4_dinov2.lvd142m` (224 px) | 86M | tùy chọn |
+| `dinov3_l` | `vit_large_patch16_dinov3.lvd1689m` | 300M | tùy chọn: nghiên cứu theo quy mô (chậm trên T4) |
 
-## Chạy trên Kaggle (2×T4)
-1. Mở `notebooks/kaggle_grace.ipynb` trên Kaggle, chọn GPU **T4 ×2**, bật Internet.
-2. Điền link Drive vào ô `DRIVE`.
-3. **Save Version → Save & Run All (Commit)**. Notebook chạy ngầm tối đa 12 giờ. Khi chạy lại, các run đã xong sẽ được bỏ qua (resume).
-4. Kết quả: `/kaggle/working/grace_runs.zip`.
+Trọng số DINOv3 cần chấp nhận license trên HuggingFace và Kaggle Secret `HF_TOKEN`.
 
-**Cách notebook tận dụng 2 GPU:**
-- `run_queue.py` chạy 2 job song song, mỗi GPU một job.
-- Ảnh được giải mã đúng một lần vào cache uint8, sau đó mọi pass đọc từ RAM và chuẩn hóa trên GPU.
-- Chạy fp16 autocast, dùng batch lớn (ViT-S 512, ViT-B 256 khi eval).
+## So sánh với SOTA bằng code gốc (`sota/`)
+`sota/run_sota.py` gọi **code chính thức** của tác giả (clone ở commit cố định), dùng đúng model, split calibration A (không nhãn) và giao thức chấm điểm như GRACE, ở cùng tỉ lệ tham số bị bỏ:
 
-**Thời gian ước tính** (chưa đo trên T4 thật): ViT-S khoảng 15–30 phút mỗi run, ViT-B khoảng 40–70 phút mỗi run (thêm 7 baseline, tái hiệu chỉnh và đường ablation không tái hiệu chỉnh). Đủ 5 dataset × 4 model (20 run) trên 2 GPU có thể vượt 12 giờ: nên chạy theo đợt (resume tự động), hoặc đặt `EXTRA = '--step 0.1'` và/hoặc `'--ablate_no_recal 0'` cho các run phụ.
+| phương pháp | hội nghị | cắt gì | ghi chú |
+|---|---|---|---|
+| SnapViT | NeurIPS 2025 | head + neuron MLP | đối thủ trực tiếp nhất: không nhãn, không train lại; gradient DINO + tìm kiếm xNES + bù SparseGPT (`sparse-gpt-dino`) |
+| VBP (Variance-Based Pruning) | ICCV 2025 (oral) | neuron MLP | `pruner.py` gốc, gộp mean vào bias, **không** fine-tune; không đạt được ngân sách vượt phần MLP |
+| ToMe | ICLR 2023 | token (không bỏ tham số) | trục khác (giảm token), so ở cùng compute ước lượng; chỉ timm ViT (CLIP, SigLIP2, DINO) |
+
+Chỉ có một sửa đổi cho tương thích: timm ≥ 1.0.20 (bắt buộc cho DINOv3) truyền thêm `is_causal` vào attention, nên các module của SnapViT được bọc để bỏ qua tham số này (luôn là False). Thuật toán của họ giữ nguyên.
+
+Không chạy được bằng code gốc: **CORP** (chưa công bố code), **Kwon et al. 2022 / FLAP / ZipLM** (code chỉ cho BERT/LLM). Các phương pháp này được cài lại trong GRACE notebook (đánh dấu `*`). **AMP** (2026) chỉ hỗ trợ open_clip/EVA-CLIP/DINOv2 cỡ g trở lên và cần distill nên không đưa vào.
+
+## Chạy trên Kaggle (2×T4): hai notebook
+| notebook | chạy gì | output |
+|---|---|---|
+| `notebooks/kaggle_grace.ipynb` | GRACE + baseline/ablation trong repo | `/kaggle/working/grace_runs.zip` |
+| `notebooks/kaggle_sota.ipynb` | SnapViT, VBP, ToMe bằng code gốc | `/kaggle/working/sota_runs.zip` (gộp bảng với GRACE nếu đặt `GRACE_RESULTS`) |
+
+1. Mở notebook trên Kaggle, chọn GPU **T4 ×2**, bật Internet, thêm Secret `HF_TOKEN`.
+2. **Save Version → Save & Run All (Commit)**: chạy ngầm tối đa 12 giờ.
+3. Job chạy theo thứ tự dataset (CUB, Cars trước), mỗi GPU một job. Quá 12 giờ thì tạo version mới, gắn output của version trước làm input và đặt `RESUME_FROM`; các run đã xong sẽ được bỏ qua.
+
+**Thời gian ước tính** (chưa đo trên T4): GRACE với ViT-B khoảng 40–70 phút mỗi run, ViT-S 15–30 phút. SnapViT khoảng 20–40 phút mỗi run (gradient + 50 lượt xNES); VBP và ToMe vài phút. 5 dataset × 5 model cần khoảng 2–3 lần chạy 12 giờ cho GRACE và 1–2 lần cho SOTA. Muốn nhanh hơn: `EXTRA = '--step 0.1 --ablate_no_recal 0'` (GRACE), `'--snap_ga_evals 25'` (SOTA).
 
 ## Output của mỗi run: `outputs/<dataset>/<model>/`
 | file | nội dung |
@@ -98,7 +120,7 @@ Trọng số DINOv3 có thể yêu cầu chấp nhận license trên HuggingFace
 
 **Toàn bộ:** `outputs/summary.md` (bảng R@1, agreement, LTT + coverage, tốc độ export, độ sát của hai cách cộng chi phí), `summary.csv`, `summary_tradeoff.png`, và `_logs/` (stdout của từng job).
 
-Các chỉ số: `r_agree` là tỉ lệ query (split C) giữ nguyên hàng xóm gần nhất trong gallery G, `p_agree` là tỉ lệ ảnh giữ nguyên prototype k-means gần nhất (lớp giả, không nhãn), `R1` là Recall@1 leave-one-out chuẩn của DML trong C (chỉ dùng nhãn để báo cáo, không được chứng nhận), `drift` là ‖f′ − f‖ trung bình.
+Các chỉ số: `r_agree` là tỉ lệ query (split C) giữ nguyên hàng xóm gần nhất trong gallery G, `p_agree` là tỉ lệ ảnh giữ nguyên prototype k-means gần nhất (lớp giả, không nhãn), `R1` là Recall@1 leave-one-out chuẩn của DML trong C, `knn` là độ chính xác 20-NN của C so với gallery G có nhãn (hai chỉ số này chỉ dùng nhãn để báo cáo, không được chứng nhận), `drift` là ‖f′ − f‖ trung bình.
 
 **Độ sát của mô hình chi phí** được báo cáo cho cả hai cách cộng: tổng bình phương (dùng trong mục tiêu) và tuyến tính (cận trên theo bất đẳng thức tam giác), để chọn bằng thực nghiệm.
 

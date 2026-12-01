@@ -54,7 +54,8 @@ def load_cache(root, model, cache_dir, which='second_half', workers=4, log=print
         import torchvision.transforms as T
         ds = ImageFolder(root, transform=T.Compose(geo + [ToUint8()]))
         idx = eval_class_indices(ds, which)
-        dl = DataLoader(Subset(ds, idx), batch_size=64, num_workers=workers)
+        # Windows spawns worker processes that re-import the calling script (no __main__ guard there): use 0
+        dl = DataLoader(Subset(ds, idx), batch_size=64, num_workers=0 if os.name == 'nt' else workers)
         t0 = time.time()
         xs, ys = [], []
         for x, y in dl:

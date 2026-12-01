@@ -228,3 +228,6 @@ outputs/
 cache/
 data/
 *.zip
+datasets/
+outputs_sota/
+ext/

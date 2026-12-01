@@ -1,7 +1,13 @@
 """Turn the raw dataset archives (downloaded from Drive) into ImageFolder layout via symlinks.
 
   python scripts/prepare_data.py --name cub      --src /kaggle/tmp/dl/cub      --dst /kaggle/working/data/cub
-  supported --name: cub | cars | pets | flowers | aircraft | imagefolder
+  python scripts/prepare_data.py --name all      --src /tmp/raw                --dst /tmp/data
+  supported --name: cub | cars | pets | flowers | aircraft | imagefolder | all
+  ('all' finds the five datasets under --src by folder name and writes <dst>/<name> for each)
+
+Accepted layouts: CUB_200_2011 (images/<class>/); Stanford Cars as car_ims + cars_annos.mat OR as
+anno_{train,test}.csv + car_data/{train,test}/<class name>/; Oxford Pets images/*.jpg; Flowers-102 as
+102flowers + imagelabels.mat OR as {train,valid,test}/<label 1..102>/; FGVC-Aircraft data/variants.txt.
 
 --src is a folder containing the archive(s) (.tgz/.tar.gz/.tar/.zip, extracted automatically) or the
 extracted files. Output: <dst>/<class>/<image> (symlinks). Class folder names are chosen so that the
@@ -35,12 +41,20 @@ def find(src, pattern):
     return hits
 
 
-def link(dst, cls, path):
+def link(dst, cls, path, name=None):
+    """symlink (Linux/Kaggle); falls back to a hard link, then a copy (e.g. Windows without symlink rights)."""
     d = os.path.join(dst, cls)
     os.makedirs(d, exist_ok=True)
-    t = os.path.join(d, os.path.basename(path))
-    if not os.path.exists(t):
+    t = os.path.join(d, name or os.path.basename(path))
+    if os.path.exists(t):
+        return
+    try:
         os.symlink(os.path.abspath(path), t)
+    except OSError:
+        try:
+            os.link(os.path.abspath(path), t)
+        except OSError:
+            shutil.copy2(path, t)
 
 
 def safe(s):
@@ -70,6 +84,24 @@ def prep_cars(src, dst):
             if os.path.exists(p):
                 link(dst, f'{c:03d}', p)
         return
+    csvs = find(src, 'anno_train.csv')
+    if csvs:                                   # anno_{train,test}.csv (fname,x1,y1,x2,y2,class 1..196) + car_data/{train,test}/<name>/
+        base = os.path.dirname(csvs[0])
+        for split in ['train', 'test']:
+            roots = [d for d in find(base, split) if os.path.isdir(d)]
+            paths = {}
+            for r in roots:
+                for f in glob.glob(os.path.join(r, '*', '*')):
+                    if f.lower().endswith(IMG):
+                        paths[os.path.basename(f)] = f
+            n = 0
+            for line in open(os.path.join(base, f'anno_{split}.csv')):
+                parts = line.strip().split(',')
+                if len(parts) < 6 or parts[0] not in paths:
+                    continue
+                link(dst, f'{int(parts[-1]):03d}', paths[parts[0]], name=f'{split}_{parts[0]}'); n += 1
+            print(f'cars {split}: {n} images')
+        return
     prep_imagefolder(src, dst)                 # e.g. Kaggle "cars by classes folder" (train/ + test/ merged)
     print('WARNING: cars without cars_annos.mat -> classes sorted by NAME, not the standard 1-196 order')
 
@@ -82,8 +114,21 @@ def prep_pets(src, dst):
 
 
 def prep_flowers(src, dst):
+    mats = find(src, 'imagelabels.mat')
+    if not mats:                               # {train,valid,test}/<label 1..102>/<image>
+        n = 0
+        for split in ['train', 'valid', 'test']:
+            for r in [d for d in find(src, split) if os.path.isdir(d)]:
+                for c in os.listdir(r):
+                    if not c.isdigit():
+                        continue
+                    for f in os.listdir(os.path.join(r, c)):
+                        if f.lower().endswith(IMG):
+                            link(dst, f'{int(c):03d}', os.path.join(r, c, f), name=f'{split}_{f}'); n += 1
+        print(f'flowers: {n} images')
+        return
     from scipy.io import loadmat
-    labels = loadmat(find(src, 'imagelabels.mat')[0])['labels'][0]
+    labels = loadmat(mats[0])['labels'][0]
     for f in find(src, 'image_*.jpg'):
         i = int(re.findall(r'(\d+)', os.path.basename(f))[0])
         link(dst, f'{int(labels[i - 1]):03d}', f)
@@ -109,15 +154,47 @@ def prep_imagefolder(src, dst):
     print(f'{len(cnt)} classes')
 
 
-ap = argparse.ArgumentParser()
-ap.add_argument('--name', required=True, choices=['cub', 'cars', 'pets', 'flowers', 'aircraft', 'imagefolder'])
-ap.add_argument('--src', required=True)
-ap.add_argument('--dst', required=True)
-a = ap.parse_args()
-extract_all(a.src)
-if os.path.exists(a.dst):
-    shutil.rmtree(a.dst)
-globals()['prep_' + a.name](a.src, a.dst)
-classes = sorted(os.listdir(a.dst))
-n = sum(len(os.listdir(os.path.join(a.dst, c))) for c in classes)
-print(f'[{a.name}] {len(classes)} classes, {n} images -> {a.dst}  (eval = classes {len(classes)//2+1}..{len(classes)})')
+# folder-name patterns used by --name all (first match wins, searched up to 3 levels below --src)
+AUTO = {'cub': ['CUB_200_2011', 'cub'], 'cars': ['Cars196', 'stanford_cars', 'cars'],
+        'pets': ['Oxford-IIIT Pet', 'oxford_pets', 'pets'], 'flowers': ['Flowers 102', 'flowers102', 'flowers'],
+        'aircraft': ['FGVC Aircraft', 'fgvc-aircraft', 'aircraft']}
+
+
+def autodetect(src):
+    dirs = [d for lvl in ('*', '*/*', '*/*/*') for d in glob.glob(os.path.join(src, lvl)) if os.path.isdir(d)]
+    found = {}
+    for name, pats in AUTO.items():
+        for pat in pats:
+            hit = [d for d in dirs if pat.lower() in os.path.basename(d).lower()]
+            if hit:
+                found[name] = sorted(hit, key=len)[0]; break
+    return found
+
+
+def run(name, src, dst):
+    if os.path.exists(dst):
+        shutil.rmtree(dst)
+    globals()['prep_' + name](src, dst)
+    classes = sorted(os.listdir(dst))
+    n = sum(len(os.listdir(os.path.join(dst, c))) for c in classes)
+    print(f'[{name}] {len(classes)} classes, {n} images -> {dst}  (eval = classes {len(classes)//2+1}..{len(classes)})')
+
+
+if __name__ == '__main__':
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--name', required=True, choices=['cub', 'cars', 'pets', 'flowers', 'aircraft', 'imagefolder', 'all'])
+    ap.add_argument('--src', required=True)
+    ap.add_argument('--dst', required=True)
+    ap.add_argument('--only', default='', help="with --name all: comma-separated subset, e.g. 'cub,cars'")
+    a = ap.parse_args()
+    extract_all(a.src)
+    if a.name == 'all':
+        found = autodetect(a.src)
+        want = [x for x in a.only.split(',') if x] or list(AUTO)
+        for name in want:
+            if name not in found:
+                print(f'[{name}] NOT FOUND under {a.src}'); continue
+            print(f'[{name}] source folder: {found[name]}')
+            run(name, found[name], os.path.join(a.dst, name))
+    else:
+        run(a.name, a.src, a.dst)
