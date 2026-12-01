@@ -63,7 +63,7 @@ Toàn bộ 5 dataset nằm trong **một file nén** trên Google Drive (link tr
 
 | tên | thư mục | định dạng nhận được | ảnh đánh giá (nửa sau số lớp) |
 |---|---|---|---|
-| `cub` | `CUB_200_2011` | `images/<lớp>/` | 5.794 ảnh, lớp 101–200 |
+| `cub` | `CUB_200_2011` | `images/<lớp>/` | 5.924 ảnh, lớp 101–200 |
 | `cars` | `Cars196` | `anno_{train,test}.csv` + `car_data/{train,test}/<tên>/` (hoặc `car_ims` + `cars_annos.mat`) | 8.131 ảnh, lớp 99–196 (id chuẩn) |
 | `aircraft` | `FGVC Aircraft` | `data/variants.txt` + `images_variant_*.txt` | 5.000 ảnh, 50 lớp |
 | `pets` | `The Oxford-IIIT Pet Dataset` | `images/<Lớp>_<id>.jpg` | ~3,6k ảnh, 19 lớp |
