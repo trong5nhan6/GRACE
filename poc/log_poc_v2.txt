@@ -1,0 +1,56 @@
+trained in 202s
+units 192, params 3.56M
+full: proto acc(B) 0.8489  R@1(B) 0.8161
+costs(mean fill) 9s
+costs(ridge fill) 11s
+  ridge cost tightness size 8: spearman 0.860, median true/pred 0.997
+  ridge cost tightness size 24: spearman 0.407, median true/pred 1.068
+  ridge cost tightness size 48: spearman 0.854, median true/pred 1.107
+
+=== remove 30% of params  (selection 18s)
+method                                p_agree    p_acc  r_agree      R@1   drift
+random + mean                           0.753    0.730    0.249    0.713   0.294
+random + ridge                          0.836    0.791    0.315    0.771   0.208
+v1 mean-cost + mean                     0.957    0.836    0.831    0.819   0.094
+v1 mean-cost + ridge                    0.975    0.839    0.927    0.824   0.058
+CORP-like (local, uniform) + ridge      0.869    0.773    0.481    0.793   0.150
+CA-knapsack + ridge                     0.977    0.841    0.927    0.824   0.060
+CA-margin-weighted + ridge              0.977    0.841    0.927    0.824   0.060
+CA-CVaR(0.2) + ridge                    0.972    0.839    0.927    0.824   0.060
+CA-multistage(3) + ridge                0.980    0.841    0.945    0.819   0.041
+
+=== remove 45% of params  (selection 18s)
+method                                p_agree    p_acc  r_agree      R@1   drift
+random + mean                           0.602    0.582    0.166    0.660   0.369
+random + ridge                          0.756    0.723    0.227    0.736   0.272
+v1 mean-cost + mean                     0.924    0.821    0.746    0.821   0.147
+v1 mean-cost + ridge                    0.970    0.836    0.902    0.829   0.065
+CORP-like (local, uniform) + ridge      0.791    0.733    0.300    0.715   0.224
+CA-knapsack + ridge                     0.975    0.839    0.897    0.826   0.064
+CA-margin-weighted + ridge              0.972    0.839    0.914    0.821   0.063
+CA-CVaR(0.2) + ridge                    0.972    0.839    0.917    0.826   0.063
+CA-multistage(3) + ridge                0.985    0.839    0.962    0.814   0.027
+
+=== remove 60% of params  (selection 18s)
+method                                p_agree    p_acc  r_agree      R@1   drift
+random + mean                           0.524    0.504    0.128    0.617   0.410
+random + ridge                          0.690    0.665    0.169    0.673   0.319
+v1 mean-cost + mean                     0.861    0.796    0.647    0.824   0.206
+v1 mean-cost + ridge                    0.945    0.826    0.783    0.834   0.106
+CORP-like (local, uniform) + ridge      0.698    0.670    0.229    0.670   0.285
+CA-knapsack + ridge                     0.955    0.834    0.791    0.824   0.085
+CA-margin-weighted + ridge              0.955    0.829    0.814    0.829   0.083
+CA-CVaR(0.2) + ridge                    0.957    0.841    0.819    0.821   0.079
+CA-multistage(3) + ridge                0.945    0.829    0.804    0.819   0.081
+
+=== remove 70% of params  (selection 18s)
+method                                p_agree    p_acc  r_agree      R@1   drift
+random + mean                           0.426    0.438    0.101    0.579   0.430
+random + ridge                          0.602    0.594    0.141    0.675   0.353
+v1 mean-cost + mean                     0.814    0.756    0.577    0.826   0.255
+v1 mean-cost + ridge                    0.851    0.801    0.569    0.826   0.218
+CORP-like (local, uniform) + ridge      0.577    0.564    0.166    0.670   0.350
+CA-knapsack + ridge                     0.814    0.773    0.554    0.831   0.247
+CA-margin-weighted + ridge              0.819    0.771    0.567    0.824   0.247
+CA-CVaR(0.2) + ridge                    0.819    0.776    0.574    0.824   0.247
+CA-multistage(3) + ridge                0.690    0.657    0.282    0.766   0.319

@@ -1,0 +1,40 @@
+train 1000  calib-A 400  eval-B 397
+trained in 48s
+units: 84  (heads 36, mlp groups 48); removable params 668k of 673k
+full model R@1 on B: 0.8564
+costs on A: (400, 84) in 3.8s
+tightness single-unit: spearman 0.988, median true/pred 1.009
+  [l1] kappa(90% q of true/pred over random sets) = 0.693
+     size  4: spearman 0.817  median true/pred 0.675
+     size  8: spearman 0.757  median true/pred 0.485
+     size 16: spearman 0.755  median true/pred 0.392
+     size 24: spearman 0.659  median true/pred 0.318
+     size 32: spearman 0.559  median true/pred 0.283
+     size 40: spearman 0.372  median true/pred 0.248
+  [l2] kappa(90% q of true/pred over random sets) = 1.344
+     size  4: spearman 0.817  median true/pred 1.031
+     size  8: spearman 0.781  median true/pred 1.023
+     size 16: spearman 0.760  median true/pred 1.065
+     size 24: spearman 0.640  median true/pred 1.108
+     size 32: spearman 0.539  median true/pred 1.145
+     size 40: spearman 0.334  median true/pred 1.149
+margin quantiles A (5/10/25/50%): [0.0004 0.0008 0.0023 0.0059]
+  [l1] alpha_pred 0.01: removes   0.0%, verify-agreement(A) 1.000, solve 0.27s, gap 0.0
+  [l1] alpha_pred 0.02: removes   0.0%, verify-agreement(A) 1.000, solve 0.26s, gap 0.0
+  [l1] alpha_pred 0.05: removes   0.0%, verify-agreement(A) 1.000, solve 0.28s, gap 0.0
+  [l1] alpha_pred 0.10: removes   0.0%, verify-agreement(A) 1.000, solve 0.31s, gap 0.0
+  [l1] alpha_pred 0.20: removes   0.0%, verify-agreement(A) 1.000, solve 0.38s, gap 0.0
+  [l1] alpha_pred 0.30: removes   0.0%, verify-agreement(A) 1.000, solve 0.47s, gap 0.0
+  [l1] alpha_pred 0.40: removes   0.0%, verify-agreement(A) 1.000, solve 0.57s, gap 0.0
+  [l2] alpha_pred 0.01: removes   0.0%, verify-agreement(A) 1.000, solve 0.57s, gap 0.0
+  [l2] alpha_pred 0.02: removes   0.0%, verify-agreement(A) 1.000, solve 0.58s, gap 0.0
+  [l2] alpha_pred 0.05: removes   0.0%, verify-agreement(A) 1.000, solve 0.57s, gap 0.0
+  [l2] alpha_pred 0.10: removes   0.0%, verify-agreement(A) 1.000, solve 0.57s, gap 0.0
+  [l2] alpha_pred 0.20: removes   0.0%, verify-agreement(A) 1.000, solve 0.55s, gap 0.0
+  [l2] alpha_pred 0.30: removes   0.0%, verify-agreement(A) 1.000, solve 0.58s, gap 0.0
+  [l2] alpha_pred 0.40: removes   0.0%, verify-agreement(A) 1.000, solve 0.57s, gap 0.0
+
+method              removed  agree(B)   R@1(B)  heads  mlpG
+
+LTT (alpha=0.05, delta=0.1, n=198): violation rate 0.000 (must be <= 0.1), mean params removed 0.0%
+saved results_poc_digits.json

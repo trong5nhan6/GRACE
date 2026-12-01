@@ -1,0 +1,20 @@
+loaded toy_encoder_v2.pt
+units 192, params 3.56M
+full: proto acc(B) 0.8489  R@1(B) 0.8161
+budget method                        p_agree  r_agree      R@1   drift    sec
+0.45   one-shot CA-knapsack            0.975    0.897    0.826   0.064      0
+0.45   iterative step 15%              0.985    0.962    0.814   0.027     17
+0.45   iterative step 5%               0.992    0.960    0.811   0.020     74
+0.45   iterative 5% + margin-w         0.995    0.945    0.811   0.020     72
+0.60   one-shot CA-knapsack            0.955    0.791    0.824   0.085      0
+0.60   iterative step 15%              0.945    0.766    0.806   0.064     26
+0.60   iterative step 5%               0.967    0.859    0.819   0.058    102
+0.60   iterative 5% + margin-w         0.977    0.869    0.819   0.054    102
+0.70   one-shot CA-knapsack            0.814    0.554    0.831   0.247      0
+0.70   iterative step 15%              0.912    0.713    0.811   0.127     36
+0.70   iterative step 5%               0.927    0.733    0.829   0.112    122
+0.70   iterative 5% + margin-w         0.935    0.725    0.831   0.110    124
+0.80   one-shot CA-knapsack            0.647    0.224    0.741   0.359      0
+0.80   iterative step 15%              0.635    0.257    0.723   0.347     43
+0.80   iterative step 5%               0.655    0.254    0.743   0.346    138
+0.80   iterative 5% + margin-w         0.647    0.257    0.746   0.346    138

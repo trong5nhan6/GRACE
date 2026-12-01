@@ -1,0 +1,10 @@
+{
+ "0.05": {
+  "violation_rate": 0.006,
+  "mean_removed": 0.17773057733428366
+ },
+ "0.1": {
+  "violation_rate": 0.022,
+  "mean_removed": 0.38911860299358514
+ }
+}
