@@ -27,12 +27,15 @@ def extract_all(src):
         if os.path.exists(done):
             continue
         out = os.path.dirname(f)
-        if low.endswith(('.tgz', '.tar.gz', '.tar')):
-            print('extract', f); tarfile.open(f).extractall(out)
-        elif low.endswith('.zip'):
-            print('extract', f); zipfile.ZipFile(f).extractall(out)
-        else:
-            continue
+        try:
+            if low.endswith(('.tgz', '.tar.gz', '.tar')):
+                print('extract', f, flush=True); tarfile.open(f).extractall(out)
+            elif low.endswith('.zip'):
+                print('extract', f, flush=True); zipfile.ZipFile(f).extractall(out)
+            else:
+                continue
+        except Exception as e:
+            print(f'ERROR extracting {f}: {e!r} (incomplete download? delete it and download again)'); continue
         open(done, 'w').close()
 
 
@@ -195,6 +198,11 @@ if __name__ == '__main__':
             if name not in found:
                 print(f'[{name}] NOT FOUND under {a.src}'); continue
             print(f'[{name}] source folder: {found[name]}')
-            run(name, found[name], os.path.join(a.dst, name))
+            try:
+                run(name, found[name], os.path.join(a.dst, name))
+            except Exception as e:            # one broken dataset must not stop the others
+                import traceback; traceback.print_exc()
+                print(f'[{name}] FAILED: {e!r}')
+                shutil.rmtree(os.path.join(a.dst, name), ignore_errors=True)
     else:
         run(a.name, a.src, a.dst)
