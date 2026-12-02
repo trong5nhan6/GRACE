@@ -17,7 +17,30 @@ ap.add_argument('--cache_dir', default='/tmp/cache')
 ap.add_argument('--datasets', default=DATASETS)
 ap.add_argument('--models', default=DEFAULT_MODELS)
 ap.add_argument('--extra', default='', help='extra args passed to every run, e.g. "--budgets 0.3,0.5"')
+ap.add_argument('--keep_cache', type=int, default=0, help='1: keep the image cache of finished datasets in cache_dir')
 a = ap.parse_args()
+
+
+def free_gb(p):
+    import shutil
+    try:
+        return shutil.disk_usage(p).free / 1e9
+    except OSError:
+        return float('nan')
+
+
+def clean_cache(d, jobs, running, cache_dir, out_root, idx=0):
+    """delete the image cache of dataset d once no queued or running job needs it (dataset-major queue)"""
+    import glob
+    if any(j[idx] == d for j in jobs) or any(r[1 + idx] == d for r in running.values()):
+        return
+    gone = 0
+    for f in glob.glob(os.path.join(cache_dir, f'{d}_*.pt')):
+        gone += os.path.getsize(f); os.remove(f)
+    print(f'  cache of {d} removed ({gone/1e9:.1f} GB) | free: /tmp {free_gb(cache_dir):.0f} GB, output {free_gb(out_root):.1f} GB', flush=True)
+
+if '--save_model' in a.extra:
+    print('WARNING: --save_model writes ~0.2-0.3 GB per budget and run into out_root; Kaggle keeps at most ~19.5 GB of output')
 
 here = os.path.dirname(os.path.abspath(__file__))
 gpus = a.gpus.split(',')
@@ -55,6 +78,8 @@ while jobs or running:
             print(f'[{(time.time()-t0)/60:6.1f} min] GPU{g} {"done" if ok else "FAILED"} {d} / {m} '
                   f'({(time.time()-ts)/60:.1f} min)' + ('' if ok else f' -> see {a.out_root}/_logs/{d}__{m}.txt'), flush=True)
             del running[g]
+            if not a.keep_cache:
+                clean_cache(d, jobs, running, a.cache_dir, a.out_root, idx=0)
 print('\nSUMMARY')
 for d, m, s, mins in status:
     print(f'  {d:10s} {m:10s} {s:12s} {mins:6.1f} min')
