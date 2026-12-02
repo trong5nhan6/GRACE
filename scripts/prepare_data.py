@@ -189,8 +189,10 @@ if __name__ == '__main__':
     ap.add_argument('--src', required=True)
     ap.add_argument('--dst', required=True)
     ap.add_argument('--only', default='', help="with --name all: comma-separated subset, e.g. 'cub,cars'")
+    ap.add_argument('--no_extract', action='store_true', help='do not unzip archives found under --src (e.g. read-only Kaggle input)')
     a = ap.parse_args()
-    extract_all(a.src)
+    if not a.no_extract:
+        extract_all(a.src)
     if a.name == 'all':
         found = autodetect(a.src)
         want = [x for x in a.only.split(',') if x] or list(AUTO)
