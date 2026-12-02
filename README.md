@@ -59,7 +59,7 @@ GRACE nén **encoder ảnh** (đầu ra là embedding). Mọi phương pháp, k�
 - **Chứng nhận** (chỉ GRACE): Learn-then-Test cho hai quyết định không nhãn ở trên.
 
 ## Dataset
-Toàn bộ 5 dataset nằm trong **một file nén** trên Google Drive (link trong notebook). Notebook tải về, giải nén và gọi `scripts/prepare_data.py --name all`. Script tự tìm 5 thư mục theo tên và tạo view ImageFolder bằng symlink. Nếu không tạo được symlink thì dùng hardlink, rồi đến copy (Windows). Thay vì Drive, có thể gắn thư mục `datasets/` làm Kaggle Dataset và đặt `KAGGLE_INPUT`; gdown với file ~9 GB đôi khi bị Google giới hạn lượt tải.
+Mỗi dataset là **một file zip riêng** trên Google Drive (link trong `DRIVE_LINKS` của notebook). `scripts/fetch_data.py` xử lý **lần lượt từng bộ**: tải zip về, giải nén vào `/tmp/datasets`, **xóa zip ngay**, rồi gọi `scripts/prepare_data.py`. Bộ nào đã xong thì được bỏ qua khi chạy lại. Script tự tìm 5 thư mục theo tên và tạo view ImageFolder bằng symlink. Nếu không tạo được symlink thì dùng hardlink, rồi đến copy (Windows). Thay vì Drive, có thể gắn thư mục `datasets/` làm Kaggle Dataset và đặt `KAGGLE_INPUT`; gdown với file ~9 GB đôi khi bị Google giới hạn lượt tải.
 
 | tên | thư mục | định dạng nhận được | ảnh đánh giá (nửa sau số lớp) |
 |---|---|---|---|
