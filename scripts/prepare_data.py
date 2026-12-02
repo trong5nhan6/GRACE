@@ -157,14 +157,14 @@ def prep_imagefolder(src, dst):
     print(f'{len(cnt)} classes')
 
 
-# folder-name patterns used by --name all (first match wins, searched up to 3 levels below --src)
+# folder-name patterns used by --name all (first match wins, searched up to 5 levels below --src)
 AUTO = {'cub': ['CUB_200_2011', 'cub'], 'cars': ['Cars196', 'stanford_cars', 'cars'],
         'pets': ['Oxford-IIIT Pet', 'oxford_pets', 'pets'], 'flowers': ['Flowers 102', 'flowers102', 'flowers'],
         'aircraft': ['FGVC Aircraft', 'fgvc-aircraft', 'aircraft']}
 
 
 def autodetect(src):
-    dirs = [d for lvl in ('*', '*/*', '*/*/*') for d in glob.glob(os.path.join(src, lvl)) if os.path.isdir(d)]
+    dirs = [d for k in range(1, 6) for d in glob.glob(os.path.join(src, *['*'] * k)) if os.path.isdir(d)]   # up to 5 levels deep
     found = {}
     for name, pats in AUTO.items():
         for pat in pats:
