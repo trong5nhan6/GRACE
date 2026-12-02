@@ -40,27 +40,56 @@ def free_gb(p):
     return shutil.disk_usage(p).free / 1e9
 
 
+QUOTA_MSG = ('Google Drive says "Quota exceeded": this file was downloaded too often and Drive blocks it for ~24 h. '
+             'Fix: upload the zips once as a Kaggle Dataset and set KAGGLE_INPUT (no quota), or in Drive use '
+             '"Make a copy" on the file and put the link of the copy in DRIVE_LINKS (a copy has a fresh quota).')
+
+
+def drive_error(p):
+    """text of a Drive HTML error page saved instead of the zip, else ''"""
+    try:
+        with open(p, 'rb') as f:
+            head = f.read(4096)
+    except OSError:
+        return ''
+    if head[:2] == b'PK':
+        return ''
+    t = head.decode('utf-8', 'replace')
+    m = re.search(r'<title>(.*?)</title>', t, re.S)
+    return (m.group(1).strip() if m else t[:120]) or 'empty file'
+
+
 def download(url, dst):
+    """True if dst is a complete zip; 'quota' if Drive refuses the file; False otherwise. Partial files are removed."""
     fid = file_id(url)
     direct = f'https://drive.usercontent.google.com/download?id={fid}&export=download&confirm=t'
-    for attempt in range(4):
+    for attempt in range(3):
         if zip_ok(dst):
             return True
-        if os.path.exists(dst):
-            with open(dst, 'rb') as f:
-                if f.read(2) != b'PK':
-                    os.remove(dst)                # an HTML error page, not a partial zip
+        err = drive_error(dst) if os.path.exists(dst) else ''
+        if err:
+            os.remove(dst)
+            if 'quota' in err.lower():
+                return 'quota'
+            print(f'    Drive answered: {err}', flush=True)
         print(f'    download attempt {attempt + 1} ...', flush=True)
-        subprocess.call(['curl', '-L', '--fail', '--retry', '5', '--retry-delay', '10', '-C', '-', '-sS', '-o', dst, direct])
+        subprocess.call(['curl', '-L', '--fail', '--retry', '3', '--retry-delay', '10', '-C', '-', '-sS', '-o', dst, direct])
     if zip_ok(dst):
         return True
+    err = drive_error(dst) if os.path.exists(dst) else ''
+    if os.path.exists(dst):
+        os.remove(dst)                            # never leave a partial download behind (disk)
+    if 'quota' in err.lower():
+        return 'quota'
     gd = shutil.which('gdown')
     if gd:
         print('    curl failed, trying gdown ...', flush=True)
+        subprocess.call([gd, '--fuzzy', url, '-O', dst])
+        if zip_ok(dst):
+            return True
         if os.path.exists(dst):
             os.remove(dst)
-        subprocess.call([gd, '--fuzzy', url, '-O', dst])
-    return zip_ok(dst)
+    return False
 
 
 def unzip(src, dst):
@@ -82,8 +111,11 @@ for name in names:
     arc = os.path.join(a.tmp, f'{name}.zip')
     os.makedirs(a.tmp, exist_ok=True)
     print(f'[{name}] downloading -> {arc}  (free in {a.tmp}: {free_gb(a.tmp):.0f} GB)', flush=True)
-    if not download(links[name], arc):
-        print(f'[{name}] DOWNLOAD FAILED: is the file shared as "Anyone with the link"?')
+    ok = download(links[name], arc)
+    if ok == 'quota':
+        print(f'[{name}] DOWNLOAD FAILED. {QUOTA_MSG}'); failed.append(name); continue
+    if not ok:
+        print(f'[{name}] DOWNLOAD FAILED: is the file shared as "Anyone with the link"? Is the disk full?')
         failed.append(name); continue
     size = os.path.getsize(arc) / 1e9
     print(f'[{name}] {size:.2f} GB downloaded in {time.time() - t0:.0f}s; unzipping -> {a.raw}', flush=True)
