@@ -1,7 +1,9 @@
 """Collect GRACE runs and (optionally) SOTA runs into summary tables + figure.
   python scripts/summarize.py --out_root /kaggle/working/outputs [--sota_root /kaggle/working/outputs_sota] [--dst DIR]
 writes <dst>/summary.csv, summary.md, summary_tradeoff.png (dst defaults to out_root, or sota_root if out_root is empty)."""
-import argparse, glob, json, os
+import argparse, glob, json, os, runpy
+ZOO = runpy.run_path(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'grace', 'zoo.py'))['MODELS']   # no torch import
+ZORDER = {v[0]: i for i, v in enumerate(ZOO.values())}   # tables follow the zoo order (ascending backbone quality)
 
 ap = argparse.ArgumentParser()
 ap.add_argument('--out_root', default='/kaggle/working/outputs')
@@ -32,7 +34,7 @@ for f in sorted(glob.glob(os.path.join(a.sota_root, '*', '*', '*', 'results.json
         if s['method'] == 'tome':
             m = dict(m, removed=float(b))
         r['budgets'].setdefault(b, {})[s['method']] = m
-runs = [runs[k] for k in sorted(runs)]
+runs = [runs[k] for k in sorted(runs, key=lambda k: (k[0], ZORDER.get(k[1], 99), k[1]))]
 print(f'{len(runs)} (dataset, model) pairs')
 dst = a.dst or (a.out_root if a.out_root and os.path.isdir(a.out_root) else a.sota_root)
 os.makedirs(dst, exist_ok=True)

@@ -2,6 +2,9 @@
 short name -> (timm name, args for every method, extra args for GRACE only), tuned for a 16 GB T4."""
 
 MODELS = {
+    # supervised ImageNet backbones (weakest frozen features for fine-grained retrieval)
+    'deit_b':    ('deit_base_patch16_224.fb_in1k', ['--bs', '256'], ['--k', '8', '--cost_bs', '32']),
+    'vit_b':     ('vit_base_patch16_224.augreg2_in21k_ft_in1k', ['--bs', '256'], ['--k', '8', '--cost_bs', '32']),
     # main table: self-supervised (DINOv3) and language-supervised (CLIP, SigLIP2) foundation encoders
     'dinov3_s':  ('vit_small_patch16_dinov3.lvd1689m', ['--bs', '512'], ['--k', '16', '--cost_bs', '64']),
     'dinov3_b':  ('vit_base_patch16_dinov3.lvd1689m', ['--bs', '256'], ['--k', '8', '--cost_bs', '32']),
@@ -15,6 +18,7 @@ MODELS = {
     'dinov3_l':  ('vit_large_patch16_dinov3.lvd1689m', ['--bs', '128'], ['--k', '4', '--cost_bs', '16']),
 }
 
-# priority order used by the notebooks
-DEFAULT_MODELS = 'dinov3_b,clip_b,siglip2_b,dino_b,dinov3_s'
+# models run by the notebooks, in ascending order of expected backbone quality
+# (frozen-feature k-NN / retrieval on fine-grained data): DeiT-B < ViT-B < CLIP-B < SigLIP2-B < DINOv2-B
+DEFAULT_MODELS = 'deit_b,vit_b,clip_b,siglip2_b,dinov2_b'
 DATASETS = 'cub,cars,aircraft,pets,flowers'

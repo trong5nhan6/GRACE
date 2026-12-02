@@ -2,7 +2,7 @@
 
 **G**lobal **R**e-linearized **A**llocation with **C**ompensation and **E**mpirical certificates.
 
-Cho một vision foundation model (DINOv3, CLIP, SigLIP2) và một ít ảnh **không nhãn**, GRACE cắt bỏ attention head và nhóm neuron MLP (bỏ hết các đơn vị của một site thì sublayer đó biến mất). Phương pháp không cần train lại. Kết quả là một **model nhỏ thật**, kèm chứng nhận thống kê: P(tỉ lệ quyết định bị đổi so với model gốc ≤ α) ≥ 1 − δ.
+Cho một vision backbone ViT (DeiT, ViT, CLIP, SigLIP2, DINOv2/v3) và một ít ảnh **không nhãn**, GRACE cắt bỏ attention head và nhóm neuron MLP (bỏ hết các đơn vị của một site thì sublayer đó biến mất). Phương pháp không cần train lại. Kết quả là một **model nhỏ thật**, kèm chứng nhận thống kê: P(tỉ lệ quyết định bị đổi so với model gốc ≤ α) ≥ 1 − δ.
 
 ## Thuật toán
 Ảnh đánh giá được chia ngẫu nhiên thành 4 phần rời nhau: **A** (calibration, không nhãn), **G** (gallery retrieval cố định), **B** (chứng nhận), **C** (báo cáo).
@@ -70,17 +70,19 @@ Toàn bộ 5 dataset nằm trong **một file nén** trên Google Drive (link tr
 | `flowers` | `The Oxford Flowers 102` | `{train,valid,test}/<nhãn 1..102>/` (hoặc `102flowers` + `imagelabels.mat`) | ~3,6k ảnh, 51 lớp |
 
 ## Model (`grace/zoo.py`)
-| tên ngắn | timm | tham số | vai trò |
-|---|---|---|---|
-| `dinov3_b` | `vit_base_patch16_dinov3.lvd1689m` | 86M | chính (self-supervised, RoPE + register) |
-| `clip_b` | `vit_base_patch16_clip_224.openai` | 86M | chính (language-supervised) |
-| `siglip2_b` | `vit_base_patch16_siglip_224.v2_webli` | 93M | chính (language-supervised, MAP pooling) |
-| `dino_b` | `vit_base_patch16_224.dino` | 86M | backbone chính của bảng SnapViT: so sánh trực tiếp |
-| `dinov3_s` | `vit_small_patch16_dinov3.lvd1689m` | 21M | model nhỏ (ít dư thừa hơn) |
-| `dinov2_b` | `vit_base_patch14_reg4_dinov2.lvd142m` (224 px) | 86M | tùy chọn |
-| `dinov3_l` | `vit_large_patch16_dinov3.lvd1689m` | 300M | tùy chọn: nghiên cứu theo quy mô (chậm trên T4) |
+Notebook chạy mặc định 5 backbone, xếp **tăng dần** theo chất lượng đặc trưng đông cứng (k-NN / retrieval trên dữ liệu fine-grained):
 
-Trọng số DINOv3 cần chấp nhận license trên HuggingFace và Kaggle Secret `HF_TOKEN`.
+| # | tên ngắn | timm | tham số | huấn luyện trước |
+|---|---|---|---|---|
+| 1 | `deit_b` | `deit_base_patch16_224.fb_in1k` | 86M | có nhãn, ImageNet-1k |
+| 2 | `vit_b` | `vit_base_patch16_224.augreg2_in21k_ft_in1k` | 86M | có nhãn, ImageNet-21k → 1k |
+| 3 | `clip_b` | `vit_base_patch16_clip_224.openai` | 86M | ảnh–text, 400M cặp |
+| 4 | `siglip2_b` | `vit_base_patch16_siglip_224.v2_webli` | 93M | ảnh–text (SigLIP2), WebLI, MAP pooling |
+| 5 | `dinov2_b` | `vit_base_patch14_reg4_dinov2.lvd142m` (224 px) | 86M | tự giám sát, LVD-142M, 4 register |
+
+Thứ tự này là kỳ vọng từ các công bố; cột "full model" trong `summary.md` cho số thật trên từng dataset.
+
+Có sẵn nhưng không chạy mặc định: `dino_b` (`vit_base_patch16_224.dino`, backbone chính của SnapViT), `dinov3_s`, `dinov3_b`, `dinov3_l` (DINOv3: cần chấp nhận license trên HuggingFace và Kaggle Secret `HF_TOKEN`).
 
 ## So sánh với SOTA bằng code gốc (`sota/`)
 `sota/run_sota.py` gọi **code chính thức** của tác giả (clone ở commit cố định), dùng đúng model, split calibration A (không nhãn) và giao thức chấm điểm như GRACE, ở cùng tỉ lệ tham số bị bỏ:
