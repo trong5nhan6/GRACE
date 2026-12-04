@@ -73,8 +73,8 @@ class Batches:
     """Iterate normalised float batches on the GPU from a uint8 CPU cache."""
     def __init__(self, x_u8, idx, bs, cfg, device):
         self.x, self.idx, self.bs, self.dev = x_u8, np.asarray(idx), bs, device
-        self.mean = torch.tensor(cfg['mean'], device=device).view(1, 3, 1, 1)
-        self.std = torch.tensor(cfg['std'], device=device).view(1, 3, 1, 1)
+        self.mean = torch.tensor([float(v) for v in cfg['mean']], dtype=torch.float32, device=device).view(1, 3, 1, 1)
+        self.std = torch.tensor([float(v) for v in cfg['std']], dtype=torch.float32, device=device).view(1, 3, 1, 1)
 
     def __len__(self):
         return (len(self.idx) + self.bs - 1) // self.bs

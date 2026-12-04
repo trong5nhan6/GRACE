@@ -57,6 +57,10 @@ ap.add_argument('--workers', type=int, default=2)
 ap.add_argument('--save_model', type=int, default=0, help='save the exported pruned model of each budget (.pt)')
 ap.add_argument('--pretrained', type=int, default=1)
 ap.add_argument('--img_size', type=int, default=0, help='input size override (e.g. 224 for DINOv2)')
+ap.add_argument('--site_dev', type=float, default=0.1,
+                help='trust region: every site (heads / MLP of a layer) loses at most (budget fraction + site_dev) of its '
+                     'parameters; 0 = uniform per site, <0 = unconstrained (global allocation)')
+ap.add_argument('--dev_sweep', default='', help="extra GRACE paths with other site_dev values, e.g. '0,0.2,-1' (ablation)")
 ap.add_argument('--max_imgs', type=int, default=0, help='debug only')
 args = ap.parse_args()
 
@@ -96,6 +100,8 @@ xl = lambda s, bs=args.bs: Batches(X8, SPL[s], bs, cfg, dev)
 xa = lambda: Batches(X8, SPL['A'], args.cost_bs, cfg, dev)
 
 sp = UnitSpace2(model, n_mlp_groups=args.groups)
+GROUPS = np.array([2 * u.layer + (u.kind == 'mlp') for u in sp.units])   # one site per (layer, heads|MLP)
+capf = lambda frac, dev: None if dev < 0 else min(1.0, frac + dev)
 P = sp.params.numpy(); U = len(P); TOT = sp.total_params
 json.dump([dict(layer=u.layer, kind=u.kind, idx=u.idx, params=u.params) for u in sp.units], open(os.path.join(OUT, 'units.json'), 'w'))
 say(f'units {U} (heads {sum(u.kind=="head" for u in sp.units)}, mlp groups {sum(u.kind=="mlp" for u in sp.units)}), '
@@ -173,7 +179,8 @@ for b in BUDGETS:
         'FLAP-like (fluctuation, mean)': (flap_like(sp, P, budget), 'mean', None),
         'CORP-like (local uniform, ridge)': (corp_like(sp, P, budget), 'ridge', None),
         'ZipLM-like (local OBS, global, ridge)': (ziplm_like(sp, P, budget, ZORD), 'ridge', None),
-        'GRACE one-shot': (solve_budget(W_rdg ** 2, P, budget, weights=wmargin, cvar_alpha=cvar)[0], 'ridge', None),
+        'GRACE one-shot': (solve_budget(W_rdg ** 2, P, budget, weights=wmargin, cvar_alpha=cvar,
+                                        groups=GROUPS, cap=capf(b, args.site_dev))[0], 'ridge', None),
     }
     for name, (zz, fill, sc) in cands.items():
         report(b, name, evaluate(zz, fill, sc)[0])
@@ -193,14 +200,16 @@ sp.clear_mask(); IPS_FULL = speed(model, xs)
 
 grid = sorted(set(np.round(np.arange(args.step, max(BUDGETS) + 1e-9, args.step), 4).tolist()) | set(BUDGETS))
 
-def run_path(recal, evaluate_all):
+def run_path(recal, evaluate_all, site_dev=None):
     """Nested path. Returns masks, per-stage metrics on C, per-stage losses on B and C."""
+    sdev = args.site_dev if site_dev is None else site_dev   # (not 'dev': that is the torch device)
     sp.set_stats(STATS0)
     path, z, W_s, curve, losses = [], np.zeros(U), W_rdg, [], []
     for i, frac in enumerate(grid):
         if i > 0:
             W_s = unit_costs(sp, xa(), dev, k=args.k, amp=amp, fill='ridge', z_fixed=z).numpy()
-        z, _ = solve_budget(W_s ** 2, P, frac * TOT, weights=wmargin, cvar_alpha=cvar, fixed=z)
+        z, _ = solve_budget(W_s ** 2, P, frac * TOT, weights=wmargin, cvar_alpha=cvar, fixed=z,
+                            groups=GROUPS, cap=capf(frac, sdev))
         if recal:
             with amp():
                 sp.recalibrate(z, xa(), dev, iters=recal)
@@ -229,7 +238,7 @@ def run_path(recal, evaluate_all):
                 torch.cuda.empty_cache()
     return path, curve, losses
 
-say(f'GRACE path ({len(grid)} stages, re-calibration iters {args.recal_iters})')
+say(f'GRACE path ({len(grid)} stages, re-calibration iters {args.recal_iters}, site_dev {args.site_dev})')
 t0 = time.time(); path, curve, losses = run_path(args.recal_iters, True); R['time_grace_s'] = time.time() - t0
 np.save(os.path.join(OUT, 'path_masks.npy'), np.array(path, dtype=np.int8))
 R['curve'] = curve
@@ -244,6 +253,13 @@ if args.ablate_no_recal and args.recal_iters:
         for b in BUDGETS:
             if abs(m['target'] - b) < 1e-6:
                 R['budgets'][str(b)]['GRACE w/o re-calibration'] = m
+for dv in [float(x) for x in args.dev_sweep.split(',') if x.strip()]:
+    say(f'ablation: GRACE path with site_dev {dv}')
+    _, curve_d, _ = run_path(args.recal_iters, False, site_dev=dv)
+    for m in curve_d:
+        for b in BUDGETS:
+            if abs(m['target'] - b) < 1e-6:
+                R['budgets'][str(b)][f'GRACE (dev={dv:g})' if dv >= 0 else 'GRACE (unconstrained)'] = m
 sp.set_stats(STATS0)
 
 say('=== summary at equal budgets (split C)')
@@ -280,7 +296,7 @@ with open(os.path.join(OUT, 'curve.csv'), 'w') as f:
     f.write('method,removed,r_agree,p_agree,R1,knn,drift\n')
     rows = [('GRACE path', m) for m in curve] + [(n, m) for d in R['budgets'].values() for n, m in d.items()]
     for name, m in rows:
-        f.write(f'{name},{m["removed"]:.4f},{m["r_agree"]:.4f},{m["p_agree"]:.4f},{m["R1"]:.4f},{m["knn"]:.4f},{m["drift"]:.4f}\n')
+        f.write(f'"{name}",{m["removed"]:.4f},{m["r_agree"]:.4f},{m["p_agree"]:.4f},{m["R1"]:.4f},{m["knn"]:.4f},{m["drift"]:.4f}\n')
 try:
     import matplotlib; matplotlib.use('Agg'); import matplotlib.pyplot as plt
     fig, ax = plt.subplots(1, 4, figsize=(21, 4.4))

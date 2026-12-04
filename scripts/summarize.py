@@ -40,17 +40,21 @@ print(f'{len(runs)} (dataset, model) pairs')
 dst = a.dst or (roots(a.out_root) or roots(a.sota_root) or [(a.out_root or a.sota_root or '.').split(',')[0]])[0]
 os.makedirs(dst, exist_ok=True)
 METHODS = [m for m in SHORT if any(m in d for r in runs for d in r['budgets'].values())]
+for m in sorted({k for r in runs for d in r['budgets'].values() for k in d} - set(METHODS)):   # e.g. 'GRACE (dev=0.2)'
+    METHODS.append(m); SHORT.setdefault(m, m.replace('GRACE (dev=', 'G-dev').replace('GRACE (unconstrained)', 'G-free').rstrip(')'))
 name = lambda r: r['model'].split('.')[0].replace('vit_', '').replace('_patch16', '').replace('_patch14', '')
 
 keys = ['dataset', 'model', 'budget', 'method', 'removed', 'r_agree', 'p_agree', 'R1', 'knn', 'full_R1', 'full_knn', 'drift', 'speedup']
-with open(os.path.join(dst, 'summary.csv'), 'w') as f:
-    f.write(','.join(keys) + '\n')
+import csv
+with open(os.path.join(dst, 'summary.csv'), 'w', newline='') as f:
+    w = csv.writer(f)                    # quotes method names that contain commas, e.g. 'Global-1st (ridge, no margin)'
+    w.writerow(keys)
     for r in runs:
         for b, d in r['budgets'].items():
             for meth, m in d.items():
                 x = dict(dataset=r['dataset'], model=r['model'], budget=float(b), method=meth, full_R1=r['full']['C']['R1'],
                          full_knn=r['full']['C'].get('knn', float('nan')), **{k: m.get(k, float('nan')) for k in keys[4:9] + ['drift', 'speedup']})
-                f.write(','.join(str(round(x[k], 5)) if isinstance(x[k], float) else str(x[k]) for k in keys) + '\n')
+                w.writerow([round(x[k], 5) if isinstance(x[k], float) else x[k] for k in keys])
 
 md = ['# GRACE results\n', 'Methods: ' + ', '.join(f'{SHORT[k]} = {k}' for k in METHODS) + '\n', NOTE + '\n']
 for metric, title in [('R1', 'Retrieval: R@1 on held-out split C (full model in brackets)'),
