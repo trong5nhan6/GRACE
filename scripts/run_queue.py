@@ -17,6 +17,7 @@ ap.add_argument('--cache_dir', default='/tmp/cache')
 ap.add_argument('--datasets', default=DATASETS)
 ap.add_argument('--models', default=DEFAULT_MODELS)
 ap.add_argument('--extra', default='', help='extra args passed to every run, e.g. "--budgets 0.3,0.5"')
+ap.add_argument('--script', default='run_grace.py', help='run_grace.py or run_cert.py (certificate study)')
 ap.add_argument('--keep_cache', type=int, default=0, help='1: keep the image cache of finished datasets in cache_dir')
 ap.add_argument('--poll', type=float, default=20, help='seconds between checks')
 ap.add_argument('--deadline', type=float, default=0, help='unix time: no job is started that would not finish before it '
@@ -53,7 +54,7 @@ for d in ds:                                  # dataset-major: the main datasets
     for m in a.models.split(','):             # so a run cut by the 12 h limit already gives complete tables
         name, common, grace_only = MODELS[m]
         extra = common + grace_only
-        out = os.path.join(a.out_root, d, name.replace('/', '_'), 'results.json')
+        out = os.path.join(a.out_root, d, name.replace('/', '_'), 'cert.json' if 'cert' in a.script else 'results.json')
         if os.path.exists(out):
             print('skip (done):', d, m); continue
         if not os.path.isdir(os.path.join(a.data_base, d)):
@@ -73,7 +74,7 @@ while jobs or running:
                 skipped.extend(jobs); jobs.clear(); break
             d, m, name, extra = jobs.pop(0)
             log = os.path.join(a.out_root, '_logs', f'{d}__{m}.txt')
-            cmd = [sys.executable, os.path.join(here, 'run_grace.py'), '--model', name, '--dataset', d,
+            cmd = [sys.executable, os.path.join(here, a.script), '--model', name, '--dataset', d,
                    '--data_root', os.path.join(a.data_base, d), '--out_root', a.out_root, '--cache_dir', a.cache_dir] + extra + a.extra.split()
             env = dict(os.environ, CUDA_VISIBLE_DEVICES=g, PYTHONUNBUFFERED='1')
             running[g] = (subprocess.Popen(cmd, stdout=open(log, 'w'), stderr=subprocess.STDOUT, env=env), d, m, time.time())

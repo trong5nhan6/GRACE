@@ -49,6 +49,7 @@ sota/run_sota.py          chạy SnapViT / VBP / ToMe bằng code gốc trên c�
 sota/run_sota_queue.py    hàng đợi SOTA, mỗi GPU một job, có resume
 notebooks/kaggle_grace.ipynb  notebook Kaggle 2×T4: GRACE
 notebooks/kaggle_sota.ipynb   notebook Kaggle 2×T4: SOTA bằng code gốc
+notebooks/kaggle_cert.ipynb   notebook Kaggle 2×T4: nghiên cứu chứng nhận (tiêu chí thực tế, lưới 1%)
 poc/              thí nghiệm CPU (toy ViT trên sklearn digits) và log kết quả (vòng 1)
 ```
 
@@ -102,6 +103,7 @@ Không chạy được bằng code gốc: **CORP** (chưa công bố code), **Kw
 |---|---|---|
 | `notebooks/kaggle_grace.ipynb` | GRACE + baseline/ablation trong repo | `/kaggle/working/grace_runs.zip` |
 | `notebooks/kaggle_sota.ipynb` | SnapViT, VBP, ToMe bằng code gốc | `/kaggle/working/sota_runs.zip` (gộp bảng với GRACE nếu đặt `GRACE_RESULTS`) |
+| `notebooks/kaggle_cert.ipynb` | Chứng nhận LTT với 6 tiêu chí (top-1, top-5, prototype, k-NN), lưới 1% tới 20%; so GRACE (có/không trust region) với CORP-like, ZipLM-like | `/kaggle/working/cert_runs_<DATASET>.zip` (`summary_cert.md`; chứng nhận lại α/δ khác offline bằng `scripts/summarize_cert.py`) |
 
 1. Mở notebook trên Kaggle, chọn GPU **T4 ×2**, bật Internet, thêm Secret `HF_TOKEN`.
 2. **Save Version → Save & Run All (Commit)**: chạy ngầm tối đa 12 giờ.

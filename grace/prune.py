@@ -21,6 +21,7 @@ from .costs import unit_costs
 class UnitSpace2(UnitSpace):
     fill = 'mean'
     lam = 1e-2
+    stat_dtype = torch.float64    # per-batch precision of the statistics (float32: much faster on GPUs without FP64)
 
     def __init__(self, model, n_mlp_groups=8):
         super().__init__(model, n_mlp_groups)
@@ -32,10 +33,21 @@ class UnitSpace2(UnitSpace):
             x = args[0]
             key = (l, k)
             if self.recording:
-                xd = x.detach().double()
                 s, n = self._acc.get(key, (0, 0))
-                self._acc[key] = (s + xd.sum(0), n + x.shape[0])
-                self._acc2[key] = self._acc2.get(key, 0) + torch.einsum('bnc,bnd->cd', xd, xd)
+                if self.stat_dtype == torch.float64:
+                    xd = x.detach().double()
+                    s_, xx = xd.sum(0), torch.einsum('bnc,bnd->cd', xd, xd)
+                else:      # fp32 per batch (FP64 is ~32x slower on T4/consumer GPUs), accumulated in fp64
+                    tf32 = torch.backends.cuda.matmul.allow_tf32
+                    torch.backends.cuda.matmul.allow_tf32 = False
+                    try:
+                        with torch.autocast(x.device.type, enabled=False):
+                            xf = x.detach().float()
+                            s_, xx = xf.sum(0).double(), torch.einsum('bnc,bnd->cd', xf, xf).double()
+                    finally:
+                        torch.backends.cuda.matmul.allow_tf32 = tf32
+                self._acc[key] = (s + s_, n + x.shape[0])
+                self._acc2[key] = self._acc2.get(key, 0) + xx
             if self.keep is not None:
                 x = self._apply_fill(key, x)
             if self.mode == 'grad':
