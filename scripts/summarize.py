@@ -21,10 +21,11 @@ NOTE = ('`*` = re-implementation in the spirit of the method (their code targets
         '(SnapViT NeurIPS 2025, VBP ICCV 2025 without fine-tuning, ToMe ICLR 2023: token merging, removes no parameters, '
         'matched on estimated compute; its "removed" column is the nominal budget).')
 
+roots = lambda v: [r for pat in v.split(',') if pat.strip() for r in sorted(glob.glob(pat.strip())) if os.path.isdir(r)]   # several roots / wildcards
 runs = {}
-for f in sorted(glob.glob(os.path.join(a.out_root, '*', '*', 'results.json'))) if a.out_root else []:
+for f in [f for r in roots(a.out_root) for f in sorted(glob.glob(os.path.join(r, '*', '*', 'results.json')))]:
     r = json.load(open(f)); runs[(r['dataset'], r['model'])] = r
-for f in sorted(glob.glob(os.path.join(a.sota_root, '*', '*', '*', 'results.json'))) if a.sota_root else []:
+for f in [f for r in roots(a.sota_root) for f in sorted(glob.glob(os.path.join(r, '*', '*', '*', 'results.json')))]:
     s = json.load(open(f))
     r = runs.setdefault((s['dataset'], s['model']), dict(dataset=s['dataset'], model=s['model'], full=s['full'],
                                                           budgets={}, ltt={}, coverage={}, export=[], tightness=[], args={}))
@@ -36,7 +37,7 @@ for f in sorted(glob.glob(os.path.join(a.sota_root, '*', '*', '*', 'results.json
         r['budgets'].setdefault(b, {})[s['method']] = m
 runs = [runs[k] for k in sorted(runs, key=lambda k: (k[0], ZORDER.get(k[1], 99), k[1]))]
 print(f'{len(runs)} (dataset, model) pairs')
-dst = a.dst or (a.out_root if a.out_root and os.path.isdir(a.out_root) else a.sota_root)
+dst = a.dst or (roots(a.out_root) or roots(a.sota_root) or [(a.out_root or a.sota_root or '.').split(',')[0]])[0]
 os.makedirs(dst, exist_ok=True)
 METHODS = [m for m in SHORT if any(m in d for r in runs for d in r['budgets'].values())]
 name = lambda r: r['model'].split('.')[0].replace('vit_', '').replace('_patch16', '').replace('_patch14', '')

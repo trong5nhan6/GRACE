@@ -20,6 +20,9 @@ ap.add_argument('--datasets', default=DATASETS)
 ap.add_argument('--models', default=DEFAULT_MODELS)
 ap.add_argument('--extra', default='', help='extra args passed to every run')
 ap.add_argument('--keep_cache', type=int, default=0, help='1: keep the image cache of finished datasets in cache_dir')
+ap.add_argument('--poll', type=float, default=20, help='seconds between checks')
+ap.add_argument('--deadline', type=float, default=0, help='unix time: no job is started that would not finish before it '
+                '(estimated from the finished ones), running jobs are stopped at it; 0 = no limit')
 a = ap.parse_args()
 
 
@@ -58,10 +61,16 @@ for d in [x for x in a.datasets.split(',') if x]:    # dataset-major (main datas
             jobs.append((meth, d, m, name, common))
 print(f'{len(jobs)} jobs on GPUs {gpus}')
 os.makedirs(os.path.join(a.out_root, '_logs'), exist_ok=True)
-running, status, t0 = {}, [], time.time()
+running, status, skipped, killed, t0 = {}, [], [], set(), time.time()
 while jobs or running:
     for g in gpus:
         if g not in running and jobs:
+            done_t = [x[-1] * 60 for x in status if x[-2] == 'OK']
+            est = sum(done_t) / len(done_t) if done_t else 0
+            if a.deadline and time.time() + est > a.deadline:
+                print(f'[{(time.time()-t0)/60:6.1f} min] time limit: {len(jobs)} job(s) not started '
+                      f'(a job takes ~{est/60:.0f} min) -> run them in another session', flush=True)
+                skipped.extend(jobs); jobs.clear(); break
             meth, d, m, name, common = jobs.pop(0)
             log = os.path.join(a.out_root, '_logs', f'{meth}__{d}__{m}.txt')
             cmd = [sys.executable, os.path.join(here, 'run_sota.py'), '--method', meth, '--repo', os.path.join(a.ext, REPOS[meth]),
@@ -70,12 +79,18 @@ while jobs or running:
             env = dict(os.environ, CUDA_VISIBLE_DEVICES=g, PYTHONUNBUFFERED='1')
             running[g] = (subprocess.Popen(cmd, stdout=open(log, 'w'), stderr=subprocess.STDOUT, env=env), meth, d, m, time.time())
             print(f'[{(time.time()-t0)/60:6.1f} min] GPU{g} start {meth} / {d} / {m}', flush=True)
-    time.sleep(20)
+    time.sleep(a.poll)
+    if a.deadline and time.time() > a.deadline:
+        for g in running:
+            if running[g][0].poll() is not None or running[g][0] in killed:
+                continue
+            running[g][0].kill(); killed.add(running[g][0])
+            print(f'time limit reached: stopping {running[g][1:-1]} (its results are lost; run it again later)', flush=True)
     for g in list(running):
         p, meth, d, m, ts = running[g]
         if p.poll() is not None:
             ok = p.returncode == 0
-            status.append((meth, d, m, 'OK' if ok else f'FAILED ({p.returncode})', (time.time() - ts) / 60))
+            status.append((meth, d, m, 'OK' if ok else ('STOPPED (time limit)' if a.deadline and time.time() > a.deadline else f'FAILED ({p.returncode})'), (time.time() - ts) / 60))
             print(f'[{(time.time()-t0)/60:6.1f} min] GPU{g} {"done" if ok else "FAILED"} {meth} / {d} / {m} '
                   f'({(time.time()-ts)/60:.1f} min)' + ('' if ok else f' -> see {a.out_root}/_logs/{meth}__{d}__{m}.txt'), flush=True)
             del running[g]
@@ -84,3 +99,5 @@ while jobs or running:
 print('\nSUMMARY')
 for meth, d, m, s, mins in status:
     print(f'  {meth:8s} {d:10s} {m:10s} {s:12s} {mins:6.1f} min')
+for j in skipped:
+    print(f'  {j[0]:8s} {j[1]:10s} {j[2]:10s} NOT STARTED (time limit)')
