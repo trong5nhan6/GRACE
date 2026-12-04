@@ -17,7 +17,7 @@ ap.add_argument('--cache_dir', default='/tmp/cache')
 ap.add_argument('--datasets', default=DATASETS)
 ap.add_argument('--models', default=DEFAULT_MODELS)
 ap.add_argument('--extra', default='', help='extra args passed to every run, e.g. "--budgets 0.3,0.5"')
-ap.add_argument('--script', default='run_grace.py', help='run_grace.py or run_cert.py (certificate study)')
+ap.add_argument('--script', default='run_grace.py', help='run_grace.py, run_cert.py (certificate study) or run_explore.py (method exploration)')
 ap.add_argument('--keep_cache', type=int, default=0, help='1: keep the image cache of finished datasets in cache_dir')
 ap.add_argument('--poll', type=float, default=20, help='seconds between checks')
 ap.add_argument('--deadline', type=float, default=0, help='unix time: no job is started that would not finish before it '

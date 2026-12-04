@@ -24,7 +24,12 @@ NOTE = ('`*` = re-implementation in the spirit of the method (their code targets
 roots = lambda v: [r for pat in v.split(',') if pat.strip() for r in sorted(glob.glob(pat.strip())) if os.path.isdir(r)]   # several roots / wildcards
 runs = {}
 for f in [f for r in roots(a.out_root) for f in sorted(glob.glob(os.path.join(r, '*', '*', 'results.json')))]:
-    r = json.load(open(f)); runs[(r['dataset'], r['model'])] = r
+    r = json.load(open(f)); k = (r['dataset'], r['model'])
+    if k in runs:                        # several GRACE-type roots (e.g. outputs + outputs_explore): merge the methods
+        for b, d in r['budgets'].items():
+            runs[k]['budgets'].setdefault(b, {}).update(d)
+    else:
+        runs[k] = r
 for f in [f for r in roots(a.sota_root) for f in sorted(glob.glob(os.path.join(r, '*', '*', '*', 'results.json')))]:
     s = json.load(open(f))
     r = runs.setdefault((s['dataset'], s['model']), dict(dataset=s['dataset'], model=s['model'], full=s['full'],
@@ -40,8 +45,14 @@ print(f'{len(runs)} (dataset, model) pairs')
 dst = a.dst or (roots(a.out_root) or roots(a.sota_root) or [(a.out_root or a.sota_root or '.').split(',')[0]])[0]
 os.makedirs(dst, exist_ok=True)
 METHODS = [m for m in SHORT if any(m in d for r in runs for d in r['budgets'].values())]
+def short(m):                            # e.g. 'GRACE-MA (dev=0.1)+RF+EA' -> 'MA-dev0.1+RF+EA'
+    base, *suf = m.split('+')
+    s = SHORT.get(base) or (base.replace('GRACE-MA (unconstrained)', 'MA-free').replace('GRACE-MA (dev=', 'MA-dev')
+                            .replace('GRACE (unconstrained)', 'G-free').replace('GRACE (dev=', 'G-dev')
+                            .replace(', cvar=', '-cvar').rstrip(')'))
+    return '+'.join([s] + suf)
 for m in sorted({k for r in runs for d in r['budgets'].values() for k in d} - set(METHODS)):   # e.g. 'GRACE (dev=0.2)'
-    METHODS.append(m); SHORT.setdefault(m, m.replace('GRACE (dev=', 'G-dev').replace('GRACE (unconstrained)', 'G-free').rstrip(')'))
+    METHODS.append(m); SHORT.setdefault(m, short(m))
 name = lambda r: r['model'].split('.')[0].replace('vit_', '').replace('_patch16', '').replace('_patch14', '')
 
 keys = ['dataset', 'model', 'budget', 'method', 'removed', 'r_agree', 'p_agree', 'R1', 'knn', 'full_R1', 'full_knn', 'drift', 'speedup']
@@ -57,6 +68,24 @@ with open(os.path.join(dst, 'summary.csv'), 'w', newline='') as f:
                 w.writerow([round(x[k], 5) if isinstance(x[k], float) else x[k] for k in keys])
 
 md = ['# GRACE results\n', 'Methods: ' + ', '.join(f'{SHORT[k]} = {k}' for k in METHODS) + '\n', NOTE + '\n']
+# leaderboard: over every (dataset, model, budget) cell, R@1 relative to the full model, rank among the methods present
+cells = [(r, b, d) for r in runs for b, d in r['budgets'].items() if len(d) > 1]
+if cells:
+    import numpy as np
+    stat = {m: dict(rel=[], rank=[], win=0, n=0) for m in METHODS}
+    for r, b, d in cells:
+        vals = {m: d[m]['R1'] for m in METHODS if m in d}
+        order = sorted(vals.values(), reverse=True)
+        for m, v in vals.items():
+            st = stat[m]; st['n'] += 1; st['rel'].append(v / r['full']['C']['R1']); st['rank'].append(1 + order.index(v))
+            st['win'] += v == order[0]
+    md.append(f'\n## Leaderboard (R@1 on C; {len(cells)} cells = dataset x model x budget; rank among the methods run on that cell)\n')
+    md.append('| method | cells | wins | mean rank | mean R@1 / full | worst R@1 / full |')
+    md.append('|---|---|---|---|---|---|')
+    for m in sorted(METHODS, key=lambda m: (np.mean(stat[m]['rank']) if stat[m]['n'] else 99)):
+        st = stat[m]
+        if st['n']:
+            md.append(f'| {SHORT[m]} | {st["n"]} | {st["win"]} | {np.mean(st["rank"]):.2f} | {np.mean(st["rel"]):.3f} | {np.min(st["rel"]):.3f} |')
 for metric, title in [('R1', 'Retrieval: R@1 on held-out split C (full model in brackets)'),
                       ('knn', 'Classification: 20-NN top-1 accuracy, queries C vs labelled gallery G (full model in brackets)'),
                       ('r_agree', 'Retrieval agreement with the full model (fixed gallery G)'),
