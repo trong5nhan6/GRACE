@@ -24,7 +24,7 @@ NOTE = ('`*` = re-implementation in the spirit of the method (their code targets
 roots = lambda v: [r for pat in v.split(',') if pat.strip() for r in sorted(glob.glob(pat.strip())) if os.path.isdir(r)]   # several roots / wildcards
 runs = {}
 for f in [f for r in roots(a.out_root) for f in sorted(glob.glob(os.path.join(r, '*', '*', 'results.json')))]:
-    r = json.load(open(f)); k = (r['dataset'], r['model'])
+    r = json.load(open(f)); k = (r['dataset'], r['model'], r.get('seed', 0))
     if k in runs:                        # several GRACE-type roots (e.g. outputs + outputs_explore): merge the methods
         for b, d in r['budgets'].items():
             runs[k]['budgets'].setdefault(b, {}).update(d)
@@ -32,7 +32,7 @@ for f in [f for r in roots(a.out_root) for f in sorted(glob.glob(os.path.join(r,
         runs[k] = r
 for f in [f for r in roots(a.sota_root) for f in sorted(glob.glob(os.path.join(r, '*', '*', '*', 'results.json')))]:
     s = json.load(open(f))
-    r = runs.setdefault((s['dataset'], s['model']), dict(dataset=s['dataset'], model=s['model'], full=s['full'],
+    r = runs.setdefault((s['dataset'], s['model'], s.get('seed', 0)), dict(dataset=s['dataset'], model=s['model'], full=s['full'],
                                                           budgets={}, ltt={}, coverage={}, export=[], tightness=[], args={}))
     for b, m in s['budgets'].items():
         if 'infeasible' in m:
@@ -40,20 +40,21 @@ for f in [f for r in roots(a.sota_root) for f in sorted(glob.glob(os.path.join(r
         if s['method'] == 'tome':
             m = dict(m, removed=float(b))
         r['budgets'].setdefault(b, {})[s['method']] = m
-runs = [runs[k] for k in sorted(runs, key=lambda k: (k[0], ZORDER.get(k[1], 99), k[1]))]
+runs = [runs[k] for k in sorted(runs, key=lambda k: (k[0], ZORDER.get(k[1], 99), k[1], k[2]))]
 print(f'{len(runs)} (dataset, model) pairs')
 dst = a.dst or (roots(a.out_root) or roots(a.sota_root) or [(a.out_root or a.sota_root or '.').split(',')[0]])[0]
 os.makedirs(dst, exist_ok=True)
 METHODS = [m for m in SHORT if any(m in d for r in runs for d in r['budgets'].values())]
 def short(m):                            # e.g. 'GRACE-MA (dev=0.1)+RF+EA' -> 'MA-dev0.1+RF+EA'
     base, *suf = m.split('+')
-    s = SHORT.get(base) or (base.replace('GRACE-MA (unconstrained)', 'MA-free').replace('GRACE-MA (dev=', 'MA-dev')
+    s = SHORT.get(base) or (base.replace('GRACE-MA (interleaved RF', 'MA-iRF').replace('GRACE (interleaved RF', 'G-iRF')
+                            .replace('CORP-like (interleaved RF)', 'CORP-iRF').replace('GRACE-MA (unconstrained)', 'MA-free').replace('GRACE-MA (dev=', 'MA-dev')
                             .replace('GRACE (unconstrained)', 'G-free').replace('GRACE (dev=', 'G-dev')
                             .replace(', cvar=', '-cvar').rstrip(')'))
     return '+'.join([s] + suf)
 for m in sorted({k for r in runs for d in r['budgets'].values() for k in d} - set(METHODS)):   # e.g. 'GRACE (dev=0.2)'
     METHODS.append(m); SHORT.setdefault(m, short(m))
-name = lambda r: r['model'].split('.')[0].replace('vit_', '').replace('_patch16', '').replace('_patch14', '')
+name = lambda r: r['model'].split('.')[0].replace('vit_', '').replace('_patch16', '').replace('_patch14', '') + (f' s{r["seed"]}' if r.get('seed') else '')
 
 keys = ['dataset', 'model', 'budget', 'method', 'removed', 'r_agree', 'p_agree', 'R1', 'knn', 'full_R1', 'full_knn', 'drift', 'speedup']
 import csv

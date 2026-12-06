@@ -54,7 +54,9 @@ for d in ds:                                  # dataset-major: the main datasets
     for m in a.models.split(','):             # so a run cut by the 12 h limit already gives complete tables
         name, common, grace_only = MODELS[m]
         extra = common + grace_only
-        out = os.path.join(a.out_root, d, name.replace('/', '_'), 'cert.json' if 'cert' in a.script else 'results.json')
+        ex = a.extra.split(); seed = ex[ex.index('--split_seed') + 1] if '--split_seed' in ex else '0'
+        out = os.path.join(a.out_root, d, name.replace('/', '_') + (f'__seed{seed}' if seed != '0' else ''),
+                           'cert.json' if 'cert' in a.script else 'results.json')
         if os.path.exists(out):
             print('skip (done):', d, m); continue
         if not os.path.isdir(os.path.join(a.data_base, d)):

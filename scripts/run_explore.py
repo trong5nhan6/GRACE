@@ -9,10 +9,22 @@ run_grace.py, so the numbers merge with the earlier GRACE / SOTA tables (scripts
   grace:D[:cvarA]            GRACE path (re-linearised + re-calibrated) with trust region site_dev = D (-1 = unconstrained,
                              the original GRACE), optionally minimising CVaR_A of the per-image load instead of the mean
   ma:D                       GRACE-MA: measured-drift allocation across sites (grace/explore.py), trust region D
+  mar:D                      GRACE-MA with INTERLEAVED re-fitting: select -> RF (in place) -> re-calibrate -> select ...
+                             (the next selection is measured on the re-fitted model)
+  gr:D                       GRACE (first-order costs) with interleaved re-fitting
+  corpi                      CORP-like with interleaved re-fitting (uniform allocation, same path; fair counterpart of mar)
+  tobs:u | tobs:ma           TOBS, target-aware structured OBS (grace/explore.py): block by block, choose the units whose
+                             removal the closed-form compensation recovers best (student input, teacher target); per-site
+                             counts uniform (u) or from the GRACE-MA allocation (ma; run ma:-1 first)
+  any spec + ':w'            decision-aware least squares (token sensitivity of the embedding x image margin weights), e.g.
+                             mar:-1:w, tobs:u:w
 --post: post-processing evaluated on top of every selection at every budget (no new selection):
   ea   embedding alignment (closed-form linear map on the embedding, its D^2 params are charged)      -> name '+EA'
   rf   output re-fitting of attn.proj / mlp.fc2 to the full model's residual stream, block by block  -> name '+RF'
        (only for the methods listed in --rf_for, it costs ~2 forward passes of split A per block)
+  rfs  ablation: re-fitting to each projection's OWN original output (layer-wise reconstruction)   -> name '+RFself'
+  drf  decision-aware re-fitting (rows weighted by token sensitivity x image margin weight)       -> name '+DRF'
+--split_seed: another random split A/G/B/C (repeat the study over seeds; outputs go to <model>__seed<k>)
 Outputs in <out_root>/<dataset>/<model>/: results.json (same format as run_grace.py), log.txt, explore_masks.npz.
 """
 import argparse, json, os, sys, time
@@ -22,7 +34,8 @@ from grace import (UnitSpace2, unit_costs, solve_budget, decision_slack, margin_
                    ziplm_orders, export_pruned, embed)
 from grace.data import load_cache, Batches
 from grace.evalkit import make_splits, Reference
-from grace.explore import measured_step, refit_outputs, fit_alignment, apply_alignment
+from grace.explore import (measured_step, fit_alignment, apply_alignment, refit_masked, Snapshot, clean_copy,
+                           decision_token_weights, tobs_prune)
 
 ap = argparse.ArgumentParser()
 ap.add_argument('--model', required=True)
@@ -41,10 +54,16 @@ ap.add_argument('--cost_bs', type=int, default=32)
 ap.add_argument('--step', type=float, default=0.05)
 ap.add_argument('--recal_iters', type=int, default=1)
 ap.add_argument('--budgets', default='0.3,0.45,0.6,0.7')
-ap.add_argument('--methods', default='corp,ziplm,grace:-1,grace:0,grace:0.1,grace:0.1:cvar0.1,ma:-1,ma:0.1')
-ap.add_argument('--post', default='ea,rf')
-ap.add_argument('--rf_for', default='corp,grace:-1,grace:0.1,ma:-1,ma:0.1')
+ap.add_argument('--methods', default='corp,ma:-1,mar:-1,corpi,tobs:u,tobs:u:w,tobs:ma,tobs:ma:w,mar:-1:w')
+ap.add_argument('--post', default='rf,rfs,drf')
+ap.add_argument('--rf_for', default='corp,ma:-1')
+ap.add_argument('--rfs_for', default='corp', help='methods that also get the RF-self ablation')
 ap.add_argument('--ma_imgs', type=int, default=128, help='images of split A used to measure the site curves (GRACE-MA)')
+ap.add_argument('--ma_stride', type=int, default=1, help='measure every k-th prefix of a site (interpolate in between)')
+ap.add_argument('--split_seed', type=int, default=0)
+ap.add_argument('--dw_beta', type=float, default=0.5, help='decision-aware rows: (1-beta) + beta * token sensitivity')
+ap.add_argument('--dw_img', type=int, default=1, help='decision-aware rows: also weight images by their margin weight')
+ap.add_argument('--dw_k', type=int, default=4, help='random projections for the token sensitivities')
 ap.add_argument('--rf_lam', type=float, default=1e-3)
 ap.add_argument('--ea_lam', type=float, default=1e-2)
 ap.add_argument('--fast_stats', type=int, default=1)
@@ -54,7 +73,7 @@ ap.add_argument('--img_size', type=int, default=0)
 ap.add_argument('--max_imgs', type=int, default=0, help='debug / local pilots')
 args = ap.parse_args()
 
-tag = args.model.replace('/', '_')
+tag = args.model.replace('/', '_') + (f'__seed{args.split_seed}' if args.split_seed else '')
 OUT = os.path.join(args.out_root, args.dataset, tag)
 os.makedirs(OUT, exist_ok=True)
 if os.path.exists(os.path.join(OUT, 'results.json')):
@@ -66,6 +85,7 @@ BUDGETS = sorted(float(b) for b in args.budgets.split(','))
 GAL_C = args.gallery == 'compressed'
 POST = [p for p in args.post.split(',') if p]
 RF_FOR = set(x for x in args.rf_for.split(',') if x)
+RFS_FOR = set(x for x in args.rfs_for.split(',') if x)
 logf = open(os.path.join(OUT, 'log.txt'), 'a')
 T0 = time.time()
 def say(*a):
@@ -77,7 +97,7 @@ kw = dict(img_size=args.img_size) if args.img_size else {}
 model = timm.create_model(args.model, pretrained=bool(args.pretrained), num_classes=0, **kw).to(dev).eval()
 cache, cfg = load_cache(args.data_root, model, args.cache_dir, workers=args.workers, log=say)
 X8, LAB = cache['x'], cache['y']
-SPL = make_splits(len(LAB), args.n_A, args.n_G, args.max_imgs)
+SPL = make_splits(len(LAB), args.n_A, args.n_G, args.max_imgs, seed=args.split_seed)
 Y = {s: LAB[torch.as_tensor(i)] for s, i in SPL.items()}
 n_eval_cls = len(cache['classes']) - len(cache['classes']) // 2
 say(f'{args.model} on {args.dataset}: A {len(SPL["A"])} G {len(SPL["G"])} C {len(SPL["C"])} | methods {args.methods} | post {POST} | {dev}')
@@ -93,6 +113,7 @@ P = sp.params.numpy(); U = len(P); TOT = sp.total_params
 with torch.no_grad(), amp():
     sp.record_stats(xa(), dev)
 STATS0 = sp.get_stats()
+FULLM, SNAP = clean_copy(model), Snapshot(model)       # RF targets / original projection weights
 
 def emb(s, z=None, fill='ridge'):
     with amp():
@@ -107,10 +128,21 @@ FULL = REF.full_metrics()
 D = E['A'].shape[1]
 say(f'units {U}, params {TOT/1e6:.2f}M | full model (C): R@1 {FULL["R1"]:.4f}  20-NN {FULL["knn"]:.4f}')
 wmargin = margin_weights(decision_slack(E['A'], REF.protos, E['G'], gallery_compressed=GAL_C, objective=args.objective))
+IMGW = None
+if args.dw_img:
+    IMGW = np.clip(wmargin / wmargin.mean(), 0.25, 4.0); IMGW = IMGW / IMGW.mean()
+_TOKW = {}
+def tokw():
+    if 'w' not in _TOKW:
+        t0 = time.time(); _TOKW['w'] = decision_token_weights(FULLM, xa(), amp, k=args.dw_k)
+        w = _TOKW['w']; say(f'decision-aware token weights: {time.time()-t0:.0f}s | CLS weight, first/last block: '
+                            f'{float(w[(0, "mlp")][0]):.2f} / {float(w[(len(model.blocks)-1, "mlp")][0]):.2f} (mean 1)')
+    return _TOKW['w']
+DW = lambda on: dict(tok_w=tokw(), img_w=IMGW, beta=args.dw_beta) if on else {}
 XSUB = [x for x in Batches(X8, SPL['A'][:args.ma_imgs], args.cost_bs, cfg, dev)]
 E_SUB = E['A'][:args.ma_imgs].to(dev)
 
-R = dict(args=vars(args), model=args.model, dataset=args.dataset, total_params=TOT, full=dict(C=FULL),
+R = dict(args=vars(args), model=args.model, seed=args.split_seed, dataset=args.dataset, total_params=TOT, full=dict(C=FULL),
          splits={s: len(i) for s, i in SPL.items()}, tightness=[], budgets={str(b): {} for b in BUDGETS},
          curve=[], ltt={}, coverage={}, export=[], time_s={})
 MASKS = {}
@@ -130,18 +162,42 @@ def finalize(spec, name, b, z):
         M = fit_alignment(emb('A', z), E['A'], args.ea_lam)
         m, _ = REF.evaluate(lambda s: apply_alignment(fn(s), M), gallery_compressed=GAL_C)
         m['removed'] = removed - D * D / TOT; report(b, name + '+EA', m)
-    if 'rf' in POST and spec in RF_FOR:
+    for post, tgt, lab, allowed, wt in (('rf', 'full', '+RF', RF_FOR, False), ('rfs', 'self', '+RFself', RFS_FOR, False),
+                                        ('drf', 'full', '+DRF', RF_FOR, True)):
+        if post not in POST or spec not in allowed or spec.split(':')[0] in INTERLEAVED:
+            continue
         t0 = time.time()
-        pm = export_pruned(sp, z); sp.clear_mask()
-        refit_outputs(pm, model, xa(), amp, lam=args.rf_lam)
-        m, _ = REF.evaluate(lambda s: emb_model(pm, s), gallery_compressed=GAL_C); m['removed'] = removed
-        report(b, name + '+RF', m)
+        sp.set_mask(z, 'ridge'); refit_masked(sp, FULLM, xa(), amp, lam=args.rf_lam, target=tgt, **DW(wt)); sp.clear_mask()
+        m, _ = REF.evaluate(fn, gallery_compressed=GAL_C); m['removed'] = removed
+        report(b, name + lab, m)
         if 'ea' in POST:
-            M = fit_alignment(emb_model(pm, 'A'), E['A'], args.ea_lam)
-            m, _ = REF.evaluate(lambda s: apply_alignment(emb_model(pm, s), M), gallery_compressed=GAL_C)
-            m['removed'] = removed - D * D / TOT; report(b, name + '+RF+EA', m)
-        say(f'    (+RF: {time.time()-t0:.0f}s)')
-        del pm
+            M = fit_alignment(emb('A', z), E['A'], args.ea_lam)
+            m, _ = REF.evaluate(lambda s: apply_alignment(fn(s), M), gallery_compressed=GAL_C)
+            m['removed'] = removed - D * D / TOT; report(b, name + lab + '+EA', m)
+        SNAP.restore()                                    # back to the selection's own weights (not interleaved)
+        say(f'    ({lab}: {time.time()-t0:.0f}s)')
+
+
+INTERLEAVED = ('mar', 'gr', 'corpi', 'tobs')
+
+
+@torch.no_grad()
+def run_tobs(spec, name, weighted):
+    src = spec.split(':')[1]
+    for b in BUDGETS:
+        if src == 'u':
+            counts = {key: int(round(b * len(uis))) for key, uis in sp.site_units.items()}
+        else:
+            zz = MASKS.get(f'GRACE-MA (unconstrained)@{b}')
+            if zz is None:
+                say(f'  {name}: no GRACE-MA mask at {b} (run ma:-1 before it) -> skipped'); continue
+            counts = {key: int(zz[uis].sum()) for key, uis in sp.site_units.items()}
+        SNAP.restore(); work = clean_copy(model)
+        z = tobs_prune(work, FULLM, sp.site_units, sp.units, counts, xa(), amp, lam=args.rf_lam, **DW(weighted))
+        MASKS[f'{name}@{b}'] = z.astype(np.int8)
+        m, _ = REF.evaluate(lambda s: emb_model(work, s), gallery_compressed=GAL_C); m['removed'] = float(P @ z / TOT)
+        report(b, name, m)
+        del work
         if dev == 'cuda':
             torch.cuda.empty_cache()
 
@@ -150,7 +206,12 @@ def name_of(spec):
     p = spec.split(':')
     if p[0] == 'corp': return 'CORP-like (local uniform, ridge)'
     if p[0] == 'ziplm': return 'ZipLM-like (local OBS, global, ridge)'
-    d = float(p[1]); base = 'GRACE' if p[0] == 'grace' else 'GRACE-MA'
+    w = ', decision-aware' if p[-1] == 'w' else ''
+    if p[0] == 'corpi': return f'CORP-like (interleaved RF{w})'
+    if p[0] == 'tobs': return f'TOBS ({"uniform" if p[1] == "u" else "MA allocation"}{w})'
+    d = float(p[1]); base = {'grace': 'GRACE', 'ma': 'GRACE-MA', 'mar': 'GRACE-MA (interleaved RF)', 'gr': 'GRACE (interleaved RF)'}[p[0]]
+    if p[0] in ('mar', 'gr'):
+        return base[:-1] + ('' if d < 0 else f', dev={d:g}') + w + ')'
     inner = 'unconstrained' if d < 0 else f'dev={d:g}'
     if len(p) > 2 and p[2].startswith('cvar'):
         inner += f', cvar={float(p[2][4:]):g}'
@@ -162,32 +223,41 @@ W0 = None
 for spec in [s for s in args.methods.split(',') if s]:
     name, kind, t0 = name_of(spec), spec.split(':')[0], time.time()
     say(f'=== {name}')
-    sp.set_stats(STATS0)
-    if kind in ('corp', 'ziplm'):
+    sp.set_stats(STATS0); SNAP.restore()
+    weighted = spec.split(':')[-1] == 'w'
+    if kind == 'tobs':
+        run_tobs(spec, name, weighted)
+    elif kind in ('corp', 'ziplm'):
         ZORD = ziplm_orders(sp, P) if kind == 'ziplm' else None
         for b in BUDGETS:
             z = corp_like(sp, P, b * TOT) if kind == 'corp' else ziplm_like(sp, P, b * TOT, ZORD)
             finalize(spec, name, b, z)
     else:
-        p = spec.split(':'); sd = float(p[1])
-        cvar = float(p[2][4:]) if len(p) > 2 and p[2].startswith('cvar') else None
-        if W0 is None:
+        p = spec.split(':'); sd = float(p[1]) if len(p) > 1 and p[1] != 'w' else -1.0
+        cvar = next((float(q[4:]) for q in p[2:] if q.startswith('cvar')), None)
+        if W0 is None and kind != 'corpi':
             W0 = unit_costs(sp, xa(), dev, k=args.k, amp=amp, fill='ridge').numpy()
         z, W = np.zeros(U), W0
         for i, frac in enumerate(grid):
-            if i > 0:
+            if i > 0 and kind != 'corpi':
                 W = unit_costs(sp, xa(), dev, k=args.k, amp=amp, fill='ridge', z_fixed=z).numpy()
-            if kind == 'grace':
+            if kind in ('grace', 'gr'):
                 z, _ = solve_budget(W ** 2, P, frac * TOT, weights=wmargin, cvar_alpha=cvar, fixed=z, groups=GROUPS, cap=capf(frac, sd))
-            else:
+            elif kind in ('ma', 'mar'):
                 z, info = measured_step(sp, z, W, P, frac * TOT, XSUB, E_SUB, wmargin[:args.ma_imgs], wmargin, amp,
-                                        groups=GROUPS, cap=capf(frac, sd))
+                                        groups=GROUPS, cap=capf(frac, sd), stride=args.ma_stride)
+            else:                                          # corpi: uniform allocation at the re-fitted model, nested
+                z = np.maximum(z, corp_like(sp, P, frac * TOT))
+            if kind in INTERLEAVED:                        # re-fit at this stage, the next selection sees it
+                sp.set_mask(z, 'ridge'); refit_masked(sp, FULLM, xa(), amp, lam=args.rf_lam, target='full', **DW(weighted))
+                sp.clear_mask()
             if args.recal_iters:
                 with amp():
                     sp.recalibrate(z, xa(), dev, iters=args.recal_iters)
             if any(abs(frac - b) < 1e-6 for b in BUDGETS):
                 finalize(spec, name, frac, z)
             say(f'  stage {i+1}/{len(grid)} {100*float(P @ z / TOT):.1f}% removed')
+    SNAP.restore()
     R['time_s'][name] = time.time() - t0
     say(f'  {name}: {R["time_s"][name]/60:.1f} min')
     json.dump(R, open(os.path.join(OUT, 'partial.json'), 'w'), indent=1)       # survives a time-limit kill
