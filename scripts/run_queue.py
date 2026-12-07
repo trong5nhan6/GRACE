@@ -57,7 +57,7 @@ for d in ds:                                  # dataset-major: the main datasets
         ex = a.extra.split(); seed = ex[ex.index('--split_seed') + 1] if '--split_seed' in ex else '0'
         out = os.path.join(a.out_root, d, name.replace('/', '_') + (f'__seed{seed}' if seed != '0' else ''),
                            'cert.json' if 'cert' in a.script else 'results.json')
-        if os.path.exists(out):
+        if os.path.exists(out) and 'explore' not in a.script:    # run_explore decides itself (it can add methods to a run)
             print('skip (done):', d, m); continue
         if not os.path.isdir(os.path.join(a.data_base, d)):
             print('skip (no data):', d); continue
@@ -68,7 +68,7 @@ running, status, skipped, killed, t0 = {}, [], [], set(), time.time()
 while jobs or running:
     for g in gpus:
         if g not in running and jobs:
-            done_t = [x[-1] * 60 for x in status if x[-2] == 'OK']
+            done_t = [x[-1] * 60 for x in status if x[-2] == 'OK' and x[-1] > 2]      # > 2 min: not an 'already done' exit
             est = sum(done_t) / len(done_t) if done_t else 0
             if a.deadline and time.time() + est > a.deadline:
                 print(f'[{(time.time()-t0)/60:6.1f} min] time limit: {len(jobs)} job(s) not started '

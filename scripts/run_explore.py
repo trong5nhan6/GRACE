@@ -76,8 +76,39 @@ args = ap.parse_args()
 tag = args.model.replace('/', '_') + (f'__seed{args.split_seed}' if args.split_seed else '')
 OUT = os.path.join(args.out_root, args.dataset, tag)
 os.makedirs(OUT, exist_ok=True)
-if os.path.exists(os.path.join(OUT, 'results.json')):
-    print('already done:', OUT); sys.exit(0)
+def name_of(spec):
+    p = spec.split(':')
+    if p[0] == 'corp': return 'CORP-like (local uniform, ridge)'
+    if p[0] == 'ziplm': return 'ZipLM-like (local OBS, global, ridge)'
+    w = ', decision-aware' if p[-1] == 'w' else ''
+    if p[0] == 'corpi': return f'CORP-like (interleaved RF{w})'
+    if p[0] == 'tobs': return f'TOBS ({"uniform" if p[1] == "u" else "MA allocation"}{w})'
+    d = float(p[1]); base = {'grace': 'GRACE', 'ma': 'GRACE-MA', 'mar': 'GRACE-MA (interleaved RF)', 'gr': 'GRACE (interleaved RF)'}[p[0]]
+    if p[0] in ('mar', 'gr'):
+        return base[:-1] + ('' if d < 0 else f', dev={d:g}') + w + ')'
+    inner = 'unconstrained' if d < 0 else f'dev={d:g}'
+    if len(p) > 2 and p[2].startswith('cvar'):
+        inner += f', cvar={float(p[2][4:]):g}'
+    return f'{base} ({inner})'
+
+
+SPECS = [s for s in args.methods.split(',') if s]
+if any(x.startswith('tobs:ma') for x in SPECS) and 'ma:-1' not in SPECS:     # TOBS(MA allocation) needs the MA masks first
+    SPECS.insert(next(i for i, x in enumerate(SPECS) if x.startswith('tobs:ma')), 'ma:-1')
+if os.path.exists(os.path.join(OUT, 'results.json')):     # finished run: add the methods it does not have yet (phased runs)
+    old = json.load(open(os.path.join(OUT, 'results.json')))
+    have = set(old.get('time_s', {}))
+    need = [sp_ for sp_ in SPECS if name_of(sp_) not in have]
+    if any(sp_.startswith('tobs:ma') for sp_ in need) and 'GRACE-MA (unconstrained)' in have:
+        mk = os.path.join(OUT, 'explore_masks.npz')
+        if not (os.path.exists(mk) and any(k.startswith('GRACE-MA (unconstrained)@') for k in np.load(mk).files)):
+            need.append('ma:-1')
+    if not need:
+        print('already done (all requested methods present):', OUT); sys.exit(0)
+    os.replace(os.path.join(OUT, 'results.json'), os.path.join(OUT, 'partial.json'))     # -> resumed below
+    if os.path.exists(os.path.join(OUT, 'explore_masks.npz')):
+        os.replace(os.path.join(OUT, 'explore_masks.npz'), os.path.join(OUT, 'partial_masks.npz'))
+    print('adding methods to a finished run:', need)
 dev = 'cuda' if torch.cuda.is_available() else 'cpu'
 torch.manual_seed(0); np.random.seed(0)
 torch.backends.cuda.matmul.allow_tf32 = True; torch.backends.cudnn.benchmark = True
@@ -214,25 +245,9 @@ def run_tobs(spec, name, weighted):
             torch.cuda.empty_cache()
 
 
-def name_of(spec):
-    p = spec.split(':')
-    if p[0] == 'corp': return 'CORP-like (local uniform, ridge)'
-    if p[0] == 'ziplm': return 'ZipLM-like (local OBS, global, ridge)'
-    w = ', decision-aware' if p[-1] == 'w' else ''
-    if p[0] == 'corpi': return f'CORP-like (interleaved RF{w})'
-    if p[0] == 'tobs': return f'TOBS ({"uniform" if p[1] == "u" else "MA allocation"}{w})'
-    d = float(p[1]); base = {'grace': 'GRACE', 'ma': 'GRACE-MA', 'mar': 'GRACE-MA (interleaved RF)', 'gr': 'GRACE (interleaved RF)'}[p[0]]
-    if p[0] in ('mar', 'gr'):
-        return base[:-1] + ('' if d < 0 else f', dev={d:g}') + w + ')'
-    inner = 'unconstrained' if d < 0 else f'dev={d:g}'
-    if len(p) > 2 and p[2].startswith('cvar'):
-        inner += f', cvar={float(p[2][4:]):g}'
-    return f'{base} ({inner})'
-
-
 grid = sorted(set(np.round(np.arange(args.step, max(BUDGETS) + 1e-9, args.step), 4).tolist()) | set(BUDGETS))
 W0 = None
-for spec in [s for s in args.methods.split(',') if s]:
+for spec in SPECS:
     name, kind, t0 = name_of(spec), spec.split(':')[0], time.time()
     if name in DONE:
         say(f'=== {name}: done in an earlier run, skipped'); continue

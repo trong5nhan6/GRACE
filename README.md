@@ -52,6 +52,7 @@ notebooks/kaggle_sota.ipynb   notebook Kaggle 2×T4: SOTA bằng code gốc
 notebooks/kaggle_cert.ipynb   notebook Kaggle 2×T4: nghiên cứu chứng nhận (tiêu chí thực tế, lưới 1%)
 notebooks/kaggle_explore.ipynb notebook Kaggle 2×T4: khám phá phương pháp (trust region, CVaR, GRACE-MA, +RF, +EA) + leaderboard
 notebooks/kaggle_round2.ipynb  notebook Kaggle 2×T4: vòng 2 (TOBS, interleaved RF, decision-aware RF, RF-self ablation)
+notebooks/colab_round2.ipynb   notebook Colab 1×T4: vòng 2b theo pha (A: TOBS uniform, B: MA + TOBS(MA)), data + kết quả trên Google Drive, chạy lại là tiếp tục
 poc/              thí nghiệm CPU (toy ViT trên sklearn digits) và log kết quả (vòng 1)
 ```
 
