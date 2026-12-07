@@ -146,6 +146,18 @@ R = dict(args=vars(args), model=args.model, seed=args.split_seed, dataset=args.d
          splits={s: len(i) for s, i in SPL.items()}, tightness=[], budgets={str(b): {} for b in BUDGETS},
          curve=[], ltt={}, coverage={}, export=[], time_s={})
 MASKS = {}
+PARTIAL = os.path.join(OUT, 'partial.json')
+DONE = set()
+if os.path.exists(PARTIAL):            # resume an interrupted / crashed run: finished methods are kept, not re-run
+    old = json.load(open(PARTIAL))
+    for b, d in old['budgets'].items():
+        R['budgets'].setdefault(b, {}).update(d)
+    R['time_s'].update(old.get('time_s', {})); DONE = set(old.get('time_s', {}))
+    if os.path.exists(os.path.join(OUT, 'partial_masks.npz')):
+        MASKS.update({k: v for k, v in np.load(os.path.join(OUT, 'partial_masks.npz')).items()})
+    if any(m.startswith('tobs:ma') for m in args.methods.split(',')) and not any(k.startswith('GRACE-MA (unconstrained)@') for k in MASKS):
+        DONE.discard('GRACE-MA (unconstrained)')                    # TOBS(MA allocation) needs its masks: run it again
+    say(f'resuming: {len(DONE)} finished methods kept from partial.json: {sorted(DONE)}')
 ROW = '  %-46s %7.1f%% %8.3f %8.3f %8.4f %8.4f %7.3f'
 def report(b, name, m):
     R['budgets'][str(b)][name] = m
@@ -222,6 +234,8 @@ grid = sorted(set(np.round(np.arange(args.step, max(BUDGETS) + 1e-9, args.step),
 W0 = None
 for spec in [s for s in args.methods.split(',') if s]:
     name, kind, t0 = name_of(spec), spec.split(':')[0], time.time()
+    if name in DONE:
+        say(f'=== {name}: done in an earlier run, skipped'); continue
     say(f'=== {name}')
     sp.set_stats(STATS0); SNAP.restore()
     weighted = spec.split(':')[-1] == 'w'
@@ -260,7 +274,8 @@ for spec in [s for s in args.methods.split(',') if s]:
     SNAP.restore()
     R['time_s'][name] = time.time() - t0
     say(f'  {name}: {R["time_s"][name]/60:.1f} min')
-    json.dump(R, open(os.path.join(OUT, 'partial.json'), 'w'), indent=1)       # survives a time-limit kill
+    json.dump(R, open(PARTIAL, 'w'), indent=1)                                  # survives a time-limit kill / crash
+    np.savez_compressed(os.path.join(OUT, 'partial_masks.npz'), **MASKS)
 sp.set_stats(STATS0)
 
 say('=== summary at equal budgets (split C)        removed  r_agree  p_agree      R@1    20-NN   drift')
@@ -271,6 +286,7 @@ for b in BUDGETS:
 np.savez_compressed(os.path.join(OUT, 'explore_masks.npz'), **MASKS)
 R['time_total_s'] = time.time() - T0
 json.dump(R, open(os.path.join(OUT, 'results.json'), 'w'), indent=1)
-if os.path.exists(os.path.join(OUT, 'partial.json')):
-    os.remove(os.path.join(OUT, 'partial.json'))
+for f in ('partial.json', 'partial_masks.npz'):
+    if os.path.exists(os.path.join(OUT, f)):
+        os.remove(os.path.join(OUT, f))
 say(f'DONE in {R["time_total_s"]/60:.1f} min -> {OUT}')

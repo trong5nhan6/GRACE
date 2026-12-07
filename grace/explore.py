@@ -366,12 +366,13 @@ def tobs_prune(work, full, site_units, units, counts, batches, amp, lam=1e-3, to
             key = (l, kind)
             lin = bp.attn.proj if part == 'attn' else bp.mlp.fc2
             G, B = _accumulate(lin, bp, bf, part, work, full, batches, amp, target='full', tok_w=tok_w, img_w=img_w, beta=beta, key=key)
+            G, B = G.cpu(), B.cpu()        # the greedy OBS runs on the CPU: batched fp64 solvers are missing from some CUDA builds
             C = lin.in_features
             reg = lam * G.diagonal()[:-1].mean()
-            Ginv = torch.linalg.inv(G + reg * torch.eye(C + 1, device=dev, dtype=torch.float64))
+            Ginv = torch.linalg.inv(G + reg * torch.eye(C + 1, dtype=torch.float64))
             Ws = Ginv @ B                                             # (C+1, D) optimum with every channel
             uis = site_units[key]
-            idx = torch.stack([torch.arange(units[u].start, units[u].end, device=dev) for u in uis])   # (n_g, d)
+            idx = torch.stack([torch.arange(units[u].start, units[u].end) for u in uis])   # (n_g, d)
             alive = list(range(len(uis)))
             n_rm = min(int(counts.get(key, 0)), len(uis))
             for _ in range(n_rm):
@@ -388,6 +389,7 @@ def tobs_prune(work, full, site_units, units, counts, batches, amp, lam=1e-3, to
                 alive.pop(j)
             if n_rm == len(uis):                                     # whole sublayer removed: optimal constant output
                 Ws[:-1] = 0
+            Ws = Ws.to(dev)
             lin.weight.data.copy_(Ws[:-1].T.to(lin.weight.dtype))
             if lin.bias is None:
                 lin.bias = torch.nn.Parameter(Ws[-1].to(lin.weight.dtype))
