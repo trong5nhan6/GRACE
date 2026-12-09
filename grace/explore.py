@@ -257,7 +257,7 @@ def refit_masked(sp, full, batches, amp, lam=1e-3, target='full', parts=('attn',
 
 
 # ---------------------------------------------------------------------------------------------- 4. decision-aware weights
-def decision_token_weights(full, batches, amp, k=4, seed=0):
+def decision_token_weights(full, batches, amp, k=4, seed=0, raw=False):
     """Sensitivity of the final embedding to every token position of the residual stream, per block:
          s_l[t] = E_x E_v || d(v . f(x)) / d x_l[t] ||^2      (v ~ N(0, I): JL estimate, k projections)
     for x_l = the stream after attention (key (l, 'head')) and after the MLP (key (l, 'mlp')) of block l.
@@ -283,6 +283,8 @@ def decision_token_weights(full, batches, amp, k=4, seed=0):
         finally:
             for h in hs:
                 h.remove()
+    if raw:                                    # un-normalised: comparable ACROSS blocks (sum over images)
+        return {q: a.float() for q, a in acc.items()}
     return {q: (a / a.mean()).float() for q, a in acc.items()}
 
 
@@ -366,27 +368,13 @@ def tobs_prune(work, full, site_units, units, counts, batches, amp, lam=1e-3, to
             key = (l, kind)
             lin = bp.attn.proj if part == 'attn' else bp.mlp.fc2
             G, B = _accumulate(lin, bp, bf, part, work, full, batches, amp, target='full', tok_w=tok_w, img_w=img_w, beta=beta, key=key)
-            G, B = G.cpu(), B.cpu()        # the greedy OBS runs on the CPU: batched fp64 solvers are missing from some CUDA builds
-            C = lin.in_features
-            reg = lam * G.diagonal()[:-1].mean()
-            Ginv = torch.linalg.inv(G + reg * torch.eye(C + 1, dtype=torch.float64))
-            Ws = Ginv @ B                                             # (C+1, D) optimum with every channel
             uis = site_units[key]
             idx = torch.stack([torch.arange(units[u].start, units[u].end) for u in uis])   # (n_g, d)
-            alive = list(range(len(uis)))
             n_rm = min(int(counts.get(key, 0)), len(uis))
-            for _ in range(n_rm):
-                I = idx[alive]
-                S = Ginv[I[:, :, None], I[:, None, :]]                 # (a, d, d)
-                Wg = Ws[I]                                            # (a, d, D)
-                dE = (Wg * torch.linalg.solve(S, Wg)).sum((1, 2))
-                j = int(torch.argmin(dE)); gi = alive[j]; c = idx[gi]
-                Sinv = torch.linalg.inv(Ginv[c][:, c])
-                Ws = Ws - Ginv[:, c] @ (Sinv @ Ws[c])
-                Ginv = Ginv - Ginv[:, c] @ Sinv @ Ginv[c]
-                Ws[c] = 0
+            # the greedy OBS runs on the CPU: batched fp64 solvers are missing from some CUDA builds
+            order, _, Ws = _greedy_obs(G.cpu(), B.cpu(), idx, n_rm, lam)
+            for gi in order:
                 z[uis[gi]] = 1
-                alive.pop(j)
             if n_rm == len(uis):                                     # whole sublayer removed: optimal constant output
                 Ws[:-1] = 0
             Ws = Ws.to(dev)
@@ -396,3 +384,52 @@ def tobs_prune(work, full, site_units, units, counts, batches, amp, lam=1e-3, to
             else:
                 lin.bias.data.copy_(Ws[-1].to(lin.bias.dtype))
     return z
+
+
+def _greedy_obs(G, B, idx, n_rm, lam):
+    """greedy structured OBS on one projection (CPU, float64). G, B: Gram matrices with the bias row last;
+    idx: (n_g, d) input channels of each unit group. Returns (order of removed groups, error increase after each
+    removal, compensated weights Ws (C+1, D))."""
+    C = G.shape[0] - 1
+    reg = lam * G.diagonal()[:-1].mean()
+    Ginv = torch.linalg.inv(G + reg * torch.eye(C + 1, dtype=torch.float64))
+    Ws = Ginv @ B
+    alive, order, inc = list(range(len(idx))), [], []
+    for _ in range(n_rm):
+        I = idx[alive]
+        S = Ginv[I[:, :, None], I[:, None, :]]
+        Wg = Ws[I]
+        dE = (Wg * torch.linalg.solve(S, Wg)).sum((1, 2))
+        j = int(torch.argmin(dE)); gi = alive[j]; c = idx[gi]
+        Sinv = torch.linalg.inv(Ginv[c][:, c])
+        Ws = Ws - Ginv[:, c] @ (Sinv @ Ws[c])
+        Ginv = Ginv - Ginv[:, c] @ Sinv @ Ginv[c]
+        Ws[c] = 0
+        order.append(gi); inc.append(float(dE[j])); alive.pop(j)
+    return order, inc, Ws
+
+
+@torch.no_grad()
+def tobs_curves(full, site_units, units, batches, amp, lam=1e-3, tok_w=None, scale=None):
+    """Pass 1 of TOBS-global: for every site of the UNPRUNED model, the compensated error curve
+         E_s(n) = increase of the least-squares optimum when n unit groups are removed greedily (structured OBS)
+    measured in the residual stream (rows weighted by tok_w[key] if given) and multiplied by scale[key] if given.
+    With tok_w = the embedding's per-token sensitivity and scale = its mean, E_s(n) is a first-order estimate of
+    the damage to the final embedding AFTER compensation -> comparable across sites (allocation by a knapsack).
+    Returns {key: (order, curve)} with curve[0] = 0, length n_g + 1."""
+    work = clean_copy(full)
+    out = {}
+    for l in range(len(work.blocks)):
+        bp, bf = work.blocks[l], full.blocks[l]
+        for part, kind in (('attn', 'head'), ('mlp', 'mlp')):
+            key = (l, kind)
+            lin = bp.attn.proj if part == 'attn' else bp.mlp.fc2
+            tw = {key: tok_w[key]} if tok_w is not None else None
+            G, B = _accumulate(lin, bp, bf, part, work, full, batches, amp, target='full', tok_w=tw, beta=1.0 if tw else 0.0, key=key)
+            uis = site_units[key]
+            idx = torch.stack([torch.arange(units[u].start, units[u].end) for u in uis])
+            order, inc, _ = _greedy_obs(G.cpu(), B.cpu(), idx, len(uis), lam)
+            c = np.concatenate([[0.0], np.cumsum(np.maximum(inc, 0.0))])
+            out[key] = ([uis[i] for i in order], c * (float(scale[key]) if scale is not None else 1.0))
+    del work
+    return out

@@ -53,6 +53,8 @@ notebooks/kaggle_cert.ipynb   notebook Kaggle 2×T4: nghiên cứu chứng nhậ
 notebooks/kaggle_explore.ipynb notebook Kaggle 2×T4: khám phá phương pháp (trust region, CVaR, GRACE-MA, +RF, +EA) + leaderboard
 notebooks/kaggle_round2.ipynb  notebook Kaggle 2×T4: vòng 2 (TOBS, interleaved RF, decision-aware RF, RF-self ablation)
 notebooks/colab_round2.ipynb   notebook Colab 1×T4: vòng 2b theo pha (A: TOBS uniform, B: MA + TOBS(MA)), data + kết quả trên Google Drive, chạy lại là tiếp tục
+notebooks/kaggle_round3.ipynb  notebook Kaggle 2×T4: vòng 3 (TOBS-global: phân bổ theo lỗi sau bù × độ nhạy embedding; ablation không độ nhạy, lambda; mức cắt 80%)
+notebooks/colab_round3.ipynb   notebook Colab 1×T4: vòng 3 theo pha, data + kết quả trên Google Drive
 poc/              thí nghiệm CPU (toy ViT trên sklearn digits) và log kết quả (vòng 1)
 ```
 

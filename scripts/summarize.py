@@ -50,7 +50,9 @@ def short(m):                            # e.g. 'GRACE-MA (dev=0.1)+RF+EA' -> 'M
     s = SHORT.get(base) or (base.replace('GRACE-MA (interleaved RF', 'MA-iRF').replace('GRACE (interleaved RF', 'G-iRF')
                             .replace('CORP-like (interleaved RF)', 'CORP-iRF').replace('GRACE-MA (unconstrained)', 'MA-free').replace('GRACE-MA (dev=', 'MA-dev')
                             .replace('GRACE (unconstrained)', 'G-free').replace('GRACE (dev=', 'G-dev')
-                            .replace(', cvar=', '-cvar').rstrip(')'))
+                            .replace(', cvar=', '-cvar')
+                            .replace('TOBS (global, no sensitivity', 'TOBS-gn').replace('TOBS (global', 'TOBS-g').replace('TOBS (uniform', 'TOBS-u')
+                            .replace('TOBS (MA allocation', 'TOBS-ma').replace(', decision-aware', '-w').replace(', lam=', '-lam').rstrip(')'))
     return '+'.join([s] + suf)
 for m in sorted({k for r in runs for d in r['budgets'].values() for k in d} - set(METHODS)):   # e.g. 'GRACE (dev=0.2)'
     METHODS.append(m); SHORT.setdefault(m, short(m))

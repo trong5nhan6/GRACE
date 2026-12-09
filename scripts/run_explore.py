@@ -35,7 +35,8 @@ from grace import (UnitSpace2, unit_costs, solve_budget, decision_slack, margin_
 from grace.data import load_cache, Batches
 from grace.evalkit import make_splits, Reference
 from grace.explore import (measured_step, fit_alignment, apply_alignment, refit_masked, Snapshot, clean_copy,
-                           decision_token_weights, tobs_prune)
+                           decision_token_weights, tobs_prune, tobs_curves)
+from grace.solve import allocate_prefixes
 
 ap = argparse.ArgumentParser()
 ap.add_argument('--model', required=True)
@@ -80,9 +81,13 @@ def name_of(spec):
     p = spec.split(':')
     if p[0] == 'corp': return 'CORP-like (local uniform, ridge)'
     if p[0] == 'ziplm': return 'ZipLM-like (local OBS, global, ridge)'
-    w = ', decision-aware' if p[-1] == 'w' else ''
+    w = ', decision-aware' if 'w' in p[2:] else ''
     if p[0] == 'corpi': return f'CORP-like (interleaved RF{w})'
-    if p[0] == 'tobs': return f'TOBS ({"uniform" if p[1] == "u" else "MA allocation"}{w})'
+    if p[0] == 'tobs':
+        lam = [x for x in p[2:] if x.startswith('l')]
+        alloc = {'u': 'uniform', 'ma': 'MA allocation', 'g': 'global', 'gn': 'global, no sensitivity'}[p[1]]
+        return (f'TOBS ({alloc}{w}'
+                + (f', lam={float(lam[0][1:]):g}' if lam else '') + ')')
     d = float(p[1]); base = {'grace': 'GRACE', 'ma': 'GRACE-MA', 'mar': 'GRACE-MA (interleaved RF)', 'gr': 'GRACE (interleaved RF)'}[p[0]]
     if p[0] in ('mar', 'gr'):
         return base[:-1] + ('' if d < 0 else f', dev={d:g}') + w + ')'
@@ -224,11 +229,42 @@ def finalize(spec, name, b, z):
 INTERLEAVED = ('mar', 'gr', 'corpi', 'tobs')
 
 
+_CURVES = {}
+def tobs_global_counts(src, b):
+    """TOBS-global: per-site compensated error curves (pass 1, unpruned model), allocation by a multiple-choice
+    knapsack:  min sum_s E_s(n_s)  s.t.  removed params >= b * total.  'g': curves in embedding units (token
+    sensitivity weighted rows x block sensitivity), 'gn': raw residual-stream error (ablation)."""
+    if src not in _CURVES:
+        t0 = time.time()
+        if src == 'g':
+            if 'raw' not in _TOKW:
+                _TOKW['raw'] = decision_token_weights(FULLM, xa(), amp, k=args.dw_k, raw=True)
+            raw = _TOKW['raw']
+            tw = {q: a / a.mean() for q, a in raw.items()}
+            sc = {q: float(a.mean()) for q, a in raw.items()}
+            _CURVES[src] = tobs_curves(FULLM, sp.site_units, sp.units, xa(), amp, lam=args.rf_lam, tok_w=tw, scale=sc)
+            say('  block sensitivities (mlp, relative to block 0): ' + ' '.join(f'{sc[(l, "mlp")] / sc[(0, "mlp")]:.2g}' for l in range(len(model.blocks))))
+        else:
+            _CURVES[src] = tobs_curves(FULLM, sp.site_units, sp.units, xa(), amp, lam=args.rf_lam)
+        say(f'  TOBS-global pass 1 ({src}): {time.time()-t0:.0f}s')
+    cur = _CURVES[src]
+    keys = list(cur)
+    errs = [cur[k][1] for k in keys]
+    pars = [np.concatenate([[0.0], np.cumsum(P[cur[k][0]])]) for k in keys]
+    n = allocate_prefixes(errs, pars, b * TOT)
+    counts = dict(zip(keys, n))
+    say(f'  allocation at {b}: ' + ' '.join(f'{k[0]}{k[1][0]}:{c}' for k, c in counts.items()))
+    return counts
+
+
 @torch.no_grad()
 def run_tobs(spec, name, weighted):
-    src = spec.split(':')[1]
+    p = spec.split(':'); src = p[1]
+    lam = next((float(x[1:]) for x in p[2:] if x.startswith('l')), args.rf_lam)
     for b in BUDGETS:
-        if src == 'u':
+        if src in ('g', 'gn'):
+            counts = tobs_global_counts(src, b)
+        elif src == 'u':
             counts = {key: int(round(b * len(uis))) for key, uis in sp.site_units.items()}
         else:
             zz = MASKS.get(f'GRACE-MA (unconstrained)@{b}')
@@ -236,7 +272,7 @@ def run_tobs(spec, name, weighted):
                 say(f'  {name}: no GRACE-MA mask at {b} (run ma:-1 before it) -> skipped'); continue
             counts = {key: int(zz[uis].sum()) for key, uis in sp.site_units.items()}
         SNAP.restore(); work = clean_copy(model)
-        z = tobs_prune(work, FULLM, sp.site_units, sp.units, counts, xa(), amp, lam=args.rf_lam, **DW(weighted))
+        z = tobs_prune(work, FULLM, sp.site_units, sp.units, counts, xa(), amp, lam=lam, **DW(weighted))
         MASKS[f'{name}@{b}'] = z.astype(np.int8)
         m, _ = REF.evaluate(lambda s: emb_model(work, s), gallery_compressed=GAL_C); m['removed'] = float(P @ z / TOT)
         report(b, name, m)
@@ -253,7 +289,7 @@ for spec in SPECS:
         say(f'=== {name}: done in an earlier run, skipped'); continue
     say(f'=== {name}')
     sp.set_stats(STATS0); SNAP.restore()
-    weighted = spec.split(':')[-1] == 'w'
+    weighted = 'w' in spec.split(':')[2:]
     if kind == 'tobs':
         run_tobs(spec, name, weighted)
     elif kind in ('corp', 'ziplm'):
