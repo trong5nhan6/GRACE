@@ -352,7 +352,8 @@ def _accumulate(lin, bp, bf, part, m, full, batches, amp, K=None, target='full',
 
 # ---------------------------------------------------------------------------------------------- 5. TOBS
 @torch.no_grad()
-def tobs_prune(work, full, site_units, units, counts, batches, amp, lam=1e-3, tok_w=None, img_w=None, beta=0.0, target='full'):
+def tobs_prune(work, full, site_units, units, counts, batches, amp, lam=1e-3, tok_w=None, img_w=None, beta=0.0, target='full',
+               swap=0, anchor=False):
     """Target-aware structured OBS ("student input, teacher target"), block by block, front to back.
     For each projection (attn.proj: heads, mlp.fc2: neuron groups) of the WORKING model (already pruned + compensated
     upstream), solve   min_W  sum_rows w_r || H_r W - Y_r ||^2 + lam ||W||^2   with H = the pruned network's own
@@ -361,7 +362,11 @@ def tobs_prune(work, full, site_units, units, counts, batches, amp, lam=1e-3, to
     exact optimal update of the remaining weights. Selection is therefore aware of what compensation can recover.
     `work`: clean copy of the model, modified in place (removed input channels get zero weights). Returns z (0/1 per unit).
     target='self': ablation (ZipLM / OBC-style objective): reproduce each projection's OWN original output on the pruned
-    network's input instead of the full network's residual stream (same solver, same counts)."""
+    network's input instead of the full network's residual stream (same solver, same counts).
+    swap > 0: after the greedy removal, exact swap local search (OSSCAR-style) on the same objective, at most `swap`
+    improving exchanges (removed group <-> kept group) per site.
+    anchor=True: the ridge shrinks the compensated weights towards the PRETRAINED weights instead of towards zero,
+        min ||H W - Y||^2 + reg ||W - W0||^2   ->  same solver with B + reg W0 (MAP with a Gaussian prior centred at W0)."""
     dev = next(work.parameters()).device
     z = np.zeros(len(units))
     for l in range(len(work.blocks)):
@@ -373,8 +378,16 @@ def tobs_prune(work, full, site_units, units, counts, batches, amp, lam=1e-3, to
             uis = site_units[key]
             idx = torch.stack([torch.arange(units[u].start, units[u].end) for u in uis])   # (n_g, d)
             n_rm = min(int(counts.get(key, 0)), len(uis))
+            G, B = G.cpu(), B.cpu()
+            if anchor:
+                lin_f = bf.attn.proj if part == 'attn' else bf.mlp.fc2
+                W0 = torch.cat([lin_f.weight.detach().double().T.cpu(),
+                                (lin_f.bias.detach().double() if lin_f.bias is not None else torch.zeros(lin_f.out_features, dtype=torch.float64))[None].cpu()])
+                B = B + lam * G.diagonal()[:-1].mean() * W0
             # the greedy OBS runs on the CPU: batched fp64 solvers are missing from some CUDA builds
-            order, _, Ws = _greedy_obs(G.cpu(), B.cpu(), idx, n_rm, lam)
+            order, _, Ws = _greedy_obs(G, B, idx, n_rm, lam)
+            if swap and 0 < n_rm < len(uis):
+                order, Ws = _swap_refine(G, B, idx, order, lam, swap)
             for gi in order:
                 z[uis[gi]] = 1
             if n_rm == len(uis):                                     # whole sublayer removed: optimal constant output
@@ -386,6 +399,46 @@ def tobs_prune(work, full, site_units, units, counts, batches, amp, lam=1e-3, to
             else:
                 lin.bias.data.copy_(Ws[-1].to(lin.bias.dtype))
     return z
+
+
+def _swap_refine(G, B, idx, removed, lam, max_swaps):
+    """Exact swap local search for the structured least-squares selection (CPU, float64). Objective = increase of the
+    ridge optimum when the channels of the removed groups are dropped:
+        dE(R) = tr(B^T W) - tr(B_K^T A_KK^-1 B_K)      (K = kept channels incl. bias, A = G + reg I, W = A^-1 B)
+              = tr(W_R^T [(A^-1)_RR]^-1 W_R)           (same value; the smaller of |K|, |R| is solved)
+    Best-improvement exchanges of one removed and one kept group until none improves or max_swaps.
+    Returns (removed groups, compensated weights Ws)."""
+    C1 = G.shape[0]
+    reg = lam * G.diagonal()[:-1].mean()
+    A = G + reg * torch.eye(C1, dtype=torch.float64)
+    M = torch.linalg.inv(A); W = M @ B; base = float((B * W).sum())
+    allg = list(range(len(idx)))
+    def chans(gs):
+        return torch.cat([idx[g] for g in gs]) if gs else torch.zeros(0, dtype=torch.long)
+    def cost(R):
+        r = chans(R)
+        if 2 * len(r) <= C1:
+            L = torch.linalg.cholesky(M[r][:, r])
+            return float((W[r] * torch.cholesky_solve(W[r], L)).sum())
+        keep = torch.ones(C1, dtype=torch.bool); keep[r] = False; k = keep.nonzero().squeeze(1)
+        L = torch.linalg.cholesky(A[k][:, k])
+        return base - float((B[k] * torch.cholesky_solve(B[k], L)).sum())
+    R = list(removed); cur = cost(R)
+    for _ in range(max_swaps):
+        K = [g for g in allg if g not in R]
+        best = (cur * (1 - 1e-9), None)
+        for i, r in enumerate(R):
+            for a in K:
+                c = cost(R[:i] + [a] + R[i + 1:])
+                if c < best[0]:
+                    best = (c, (i, a))
+        if best[1] is None:
+            break
+        i, a = best[1]; R[i] = a; cur = best[0]
+    keep = torch.ones(C1, dtype=torch.bool); keep[chans(R)] = False; k = keep.nonzero().squeeze(1)
+    Ws = torch.zeros_like(B)
+    Ws[k] = torch.linalg.solve(A[k][:, k], B[k])
+    return R, Ws
 
 
 def _greedy_obs(G, B, idx, n_rm, lam, on_step=None):

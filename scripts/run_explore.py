@@ -20,7 +20,10 @@ run_grace.py, so the numbers merge with the earlier GRACE / SOTA tables (scripts
                              model): g = weighted OBS fit (round 3), gn = no sensitivity, gc = plain fit scored by the
                              embedding sensitivity, gho = same scored on held-out images (split G)
   tobs options               ':l<lam>' ridge of that run (e.g. tobs:u:l0.01), ':self' own-output target (ZipLM/OBC-style
-                             ablation, e.g. tobs:u:self)
+                             ablation, e.g. tobs:u:self), ':anc' ridge towards the PRETRAINED weights instead of zero,
+                             ':swap<k>' exact swap local search after the greedy (<= k exchanges per site), ':calAB'
+                             calibrate on splits A + B (diagnostic: estimation error); tobs:inc / tobs:dec = SlimGPT-style
+                             depth profile (deeper blocks pruned more / less), same total
   any spec + ':w'            decision-aware least squares (token sensitivity of the embedding x image margin weights), e.g.
                              mar:-1:w, tobs:u:w
 --post: post-processing evaluated on top of every selection at every budget (no new selection):
@@ -94,8 +97,12 @@ def name_of(spec):
     if p[0] == 'tobs':
         lam = [x for x in p[2:] if x.startswith('l')]
         alloc = {'u': 'uniform', 'ma': 'MA allocation', 'g': 'global', 'gn': 'global, no sensitivity',
-                 'gc': 'global, consistent', 'gho': 'global, held-out'}[p[1]]
+                 'gc': 'global, consistent', 'gho': 'global, held-out', 'inc': 'depth-increasing',
+                 'dec': 'depth-decreasing'}[p[1]]
+        sw = [x for x in p[2:] if x.startswith('swap')]
         return (f'TOBS ({alloc}{w}' + (', own-output target' if 'self' in p[2:] else '')
+                + (', anchored' if 'anc' in p[2:] else '') + (f', swap{sw[0][4:]}' if sw else '')
+                + (', calib A+B' if 'calAB' in p[2:] else '')
                 + (f', lam={float(lam[0][1:]):g}' if lam else '') + ')')
     d = float(p[1]); base = {'grace': 'GRACE', 'ma': 'GRACE-MA', 'mar': 'GRACE-MA (interleaved RF)', 'gr': 'GRACE (interleaved RF)'}[p[0]]
     if p[0] in ('mar', 'gr'):
@@ -272,13 +279,32 @@ def tobs_global_counts(src, b, lam):
     return counts
 
 
+def depth_counts(b, slope):
+    """SlimGPT-style depth profile: site fraction proportional to 1 + slope * (2 l / (L-1) - 1) (slope > 0: prune deeper
+    blocks more), scaled so the removed parameters match b * TOT (bisection on the scale)."""
+    L = len(model.blocks); keys = list(sp.site_units)
+    def cnt(m):
+        return {k: int(round(np.clip(m * (1 + slope * (2 * k[0] / (L - 1) - 1)), 0, 1) * len(sp.site_units[k]))) for k in keys}
+    rem = lambda c: sum(c[k] * P[sp.site_units[k]].mean() for k in keys)
+    lo, hi = 0.0, 2.0
+    for _ in range(40):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if rem(cnt(mid)) < b * TOT else (lo, mid)
+    return cnt(hi)
+
+
 @torch.no_grad()
 def run_tobs(spec, name, weighted):
     p = spec.split(':'); src = p[1]
     lam = next((float(x[1:]) for x in p[2:] if x.startswith('l')), args.rf_lam)
     target = 'self' if 'self' in p[2:] else 'full'
+    anchor = 'anc' in p[2:]
+    swap = next((int(x[4:]) for x in p[2:] if x.startswith('swap')), 0)
+    cal = (lambda: Batches(X8, np.concatenate([SPL['A'], SPL['B']]), args.cost_bs, cfg, dev)) if 'calAB' in p[2:] else xa
     for b in BUDGETS:
-        if src in ('g', 'gn', 'gc', 'gho'):
+        if src in ('inc', 'dec'):
+            counts = depth_counts(b, 0.3 if src == 'inc' else -0.3)
+        elif src in ('g', 'gn', 'gc', 'gho'):
             counts = tobs_global_counts(src, b, lam)
         elif src == 'u':
             counts = (uniform_counts(sp, P, b * TOT) if args.match else
@@ -289,7 +315,8 @@ def run_tobs(spec, name, weighted):
                 say(f'  {name}: no GRACE-MA mask at {b} (run ma:-1 before it) -> skipped'); continue
             counts = {key: int(zz[uis].sum()) for key, uis in sp.site_units.items()}
         SNAP.restore(); work = clean_copy(model)
-        z = tobs_prune(work, FULLM, sp.site_units, sp.units, counts, xa(), amp, lam=lam, target=target, **DW(weighted))
+        z = tobs_prune(work, FULLM, sp.site_units, sp.units, counts, cal(), amp, lam=lam, target=target, swap=swap,
+                       anchor=anchor, **DW(weighted))
         MASKS[f'{name}@{b}'] = z.astype(np.int8)
         m, _ = REF.evaluate(lambda s: emb_model(work, s), gallery_compressed=GAL_C); m['removed'] = float(P @ z / TOT)
         report(b, name, m)
