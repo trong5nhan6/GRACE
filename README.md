@@ -55,6 +55,9 @@ notebooks/kaggle_round2.ipynb  notebook Kaggle 2×T4: vòng 2 (TOBS, interleaved
 notebooks/colab_round2.ipynb   notebook Colab 1×T4: vòng 2b theo pha (A: TOBS uniform, B: MA + TOBS(MA)), data + kết quả trên Google Drive, chạy lại là tiếp tục
 notebooks/kaggle_round3.ipynb  notebook Kaggle 2×T4: vòng 3 (TOBS-global: phân bổ theo lỗi sau bù × độ nhạy embedding; ablation không độ nhạy, lambda; mức cắt 80%)
 notebooks/colab_round3.ipynb   notebook Colab 1×T4: vòng 3 theo pha, data + kết quả trên Google Drive
+notebooks/kaggle_round4_core.ipynb  vòng 4, track 1 (Kaggle 2×T4): thiết kế 2×2 target × bộ chọn (CORP*+RF/+RFself, TOBS-u, TOBS-self ≈ ZipLM), ZipLM-like, khớp đúng số tham số, đo tốc độ
+notebooks/colab_round4_cv.ipynb     vòng 4, track 2 (Colab 1×T4): đường cong lỗi sau bù đo ngoài mẫu (TOBS-gho) / nhất quán (TOBS-gc) cho phân bổ toàn cục
+notebooks/kaggle_round4_scale.ipynb vòng 4, track 3 (Kaggle 2×T4): ViT-L (CLIP-L/14, DINOv2-L/14), cùng thiết kế 2×2
 poc/              thí nghiệm CPU (toy ViT trên sklearn digits) và log kết quả (vòng 1)
 ```
 

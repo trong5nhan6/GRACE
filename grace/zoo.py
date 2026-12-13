@@ -16,6 +16,8 @@ MODELS = {
     'dinov2_b':  ('vit_base_patch14_reg4_dinov2.lvd142m', ['--bs', '256', '--img_size', '224'], ['--k', '8', '--cost_bs', '32']),
     # scaling study (slow on a T4: run last / only on 1-2 datasets)
     'dinov3_l':  ('vit_large_patch16_dinov3.lvd1689m', ['--bs', '128'], ['--k', '4', '--cost_bs', '16']),
+    'clip_l':    ('vit_large_patch14_clip_224.openai', ['--bs', '128'], ['--k', '4', '--cost_bs', '16']),
+    'dinov2_l':  ('vit_large_patch14_reg4_dinov2.lvd142m', ['--bs', '128', '--img_size', '224'], ['--k', '4', '--cost_bs', '16']),
 }
 
 # models run by the notebooks, in ascending order of expected backbone quality

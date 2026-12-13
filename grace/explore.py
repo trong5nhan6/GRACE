@@ -352,14 +352,16 @@ def _accumulate(lin, bp, bf, part, m, full, batches, amp, K=None, target='full',
 
 # ---------------------------------------------------------------------------------------------- 5. TOBS
 @torch.no_grad()
-def tobs_prune(work, full, site_units, units, counts, batches, amp, lam=1e-3, tok_w=None, img_w=None, beta=0.0):
+def tobs_prune(work, full, site_units, units, counts, batches, amp, lam=1e-3, tok_w=None, img_w=None, beta=0.0, target='full'):
     """Target-aware structured OBS ("student input, teacher target"), block by block, front to back.
     For each projection (attn.proj: heads, mlp.fc2: neuron groups) of the WORKING model (already pruned + compensated
     upstream), solve   min_W  sum_rows w_r || H_r W - Y_r ||^2 + lam ||W||^2   with H = the pruned network's own
     activations and Y = the FULL network's residual stream. Remove counts[site] unit groups greedily, each time the group
     whose removal increases the optimum least (exact structured OBS:  dE_g = tr(W_g^T [(G^-1)_gg]^-1 W_g)), with the
     exact optimal update of the remaining weights. Selection is therefore aware of what compensation can recover.
-    `work`: clean copy of the model, modified in place (removed input channels get zero weights). Returns z (0/1 per unit)."""
+    `work`: clean copy of the model, modified in place (removed input channels get zero weights). Returns z (0/1 per unit).
+    target='self': ablation (ZipLM / OBC-style objective): reproduce each projection's OWN original output on the pruned
+    network's input instead of the full network's residual stream (same solver, same counts)."""
     dev = next(work.parameters()).device
     z = np.zeros(len(units))
     for l in range(len(work.blocks)):
@@ -367,7 +369,7 @@ def tobs_prune(work, full, site_units, units, counts, batches, amp, lam=1e-3, to
         for part, kind in (('attn', 'head'), ('mlp', 'mlp')):
             key = (l, kind)
             lin = bp.attn.proj if part == 'attn' else bp.mlp.fc2
-            G, B = _accumulate(lin, bp, bf, part, work, full, batches, amp, target='full', tok_w=tok_w, img_w=img_w, beta=beta, key=key)
+            G, B = _accumulate(lin, bp, bf, part, work, full, batches, amp, target=target, tok_w=tok_w, img_w=img_w, beta=beta, key=key)
             uis = site_units[key]
             idx = torch.stack([torch.arange(units[u].start, units[u].end) for u in uis])   # (n_g, d)
             n_rm = min(int(counts.get(key, 0)), len(uis))
@@ -386,15 +388,17 @@ def tobs_prune(work, full, site_units, units, counts, batches, amp, lam=1e-3, to
     return z
 
 
-def _greedy_obs(G, B, idx, n_rm, lam):
+def _greedy_obs(G, B, idx, n_rm, lam, on_step=None):
     """greedy structured OBS on one projection (CPU, float64). G, B: Gram matrices with the bias row last;
     idx: (n_g, d) input channels of each unit group. Returns (order of removed groups, error increase after each
-    removal, compensated weights Ws (C+1, D))."""
+    removal, compensated weights Ws (C+1, D)). on_step(Ws), if given, is called before the first removal and after each."""
     C = G.shape[0] - 1
     reg = lam * G.diagonal()[:-1].mean()
     Ginv = torch.linalg.inv(G + reg * torch.eye(C + 1, dtype=torch.float64))
     Ws = Ginv @ B
     alive, order, inc = list(range(len(idx))), [], []
+    if on_step is not None:
+        on_step(Ws)
     for _ in range(n_rm):
         I = idx[alive]
         S = Ginv[I[:, :, None], I[:, None, :]]
@@ -406,16 +410,24 @@ def _greedy_obs(G, B, idx, n_rm, lam):
         Ginv = Ginv - Ginv[:, c] @ Sinv @ Ginv[c]
         Ws[c] = 0
         order.append(gi); inc.append(float(dE[j])); alive.pop(j)
+        if on_step is not None:
+            on_step(Ws)
     return order, inc, Ws
 
 
 @torch.no_grad()
-def tobs_curves(full, site_units, units, batches, amp, lam=1e-3, tok_w=None, scale=None):
+def tobs_curves(full, site_units, units, batches, amp, lam=1e-3, tok_w=None, scale=None, fit='weighted', score_batches=None):
     """Pass 1 of TOBS-global: for every site of the UNPRUNED model, the compensated error curve
          E_s(n) = increase of the least-squares optimum when n unit groups are removed greedily (structured OBS)
     measured in the residual stream (rows weighted by tok_w[key] if given) and multiplied by scale[key] if given.
     With tok_w = the embedding's per-token sensitivity and scale = its mean, E_s(n) is a first-order estimate of
     the damage to the final embedding AFTER compensation -> comparable across sites (allocation by a knapsack).
+    fit='weighted' (round 3, 'g'): the OBS fit itself uses the weighted rows. At late blocks the embedding reads ~only the
+        CLS token -> ~1 row per image for thousands of weights: the fit interpolates the calibration rows and the
+        in-sample curve is ~0 (whole late sublayers look free to remove).
+    fit='plain' ('gc', 'gho'): order + compensated weights from the UNWEIGHTED fit (exactly what the pruning pass does),
+        the error of those weights scored with the weighted rows, on `score_batches` (held-out images) if given, else on
+        the fitting images. Score = e(W_n) - e(W_0), e(W) = tr(W^T G_s W) - 2 tr(W^T B_s) (the constant cancels).
     Returns {key: (order, curve)} with curve[0] = 0, length n_g + 1."""
     work = clean_copy(full)
     out = {}
@@ -425,11 +437,21 @@ def tobs_curves(full, site_units, units, batches, amp, lam=1e-3, tok_w=None, sca
             key = (l, kind)
             lin = bp.attn.proj if part == 'attn' else bp.mlp.fc2
             tw = {key: tok_w[key]} if tok_w is not None else None
-            G, B = _accumulate(lin, bp, bf, part, work, full, batches, amp, target='full', tok_w=tw, beta=1.0 if tw else 0.0, key=key)
             uis = site_units[key]
             idx = torch.stack([torch.arange(units[u].start, units[u].end) for u in uis])
-            order, inc, _ = _greedy_obs(G.cpu(), B.cpu(), idx, len(uis), lam)
-            c = np.concatenate([[0.0], np.cumsum(np.maximum(inc, 0.0))])
+            if fit == 'weighted':
+                G, B = _accumulate(lin, bp, bf, part, work, full, batches, amp, target='full', tok_w=tw, beta=1.0 if tw else 0.0, key=key)
+                order, inc, _ = _greedy_obs(G.cpu(), B.cpu(), idx, len(uis), lam)
+                c = np.concatenate([[0.0], np.cumsum(np.maximum(inc, 0.0))])
+            else:
+                G, B = _accumulate(lin, bp, bf, part, work, full, batches, amp, target='full', key=key)
+                Gs, Bs = _accumulate(lin, bp, bf, part, work, full, score_batches or batches, amp, target='full',
+                                     tok_w=tw, beta=1.0 if tw else 0.0, key=key)
+                Gs, Bs = Gs.cpu(), Bs.cpu()
+                e = []
+                score = lambda W: e.append(float((W * (Gs @ W)).sum() - 2 * (W * Bs).sum()))
+                order, _, _ = _greedy_obs(G.cpu(), B.cpu(), idx, len(uis), lam, on_step=score)
+                c = np.array(e) - e[0]
             out[key] = ([uis[i] for i in order], c * (float(scale[key]) if scale is not None else 1.0))
     del work
     return out

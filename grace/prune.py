@@ -172,9 +172,31 @@ def _site_modules(space):
     return {(l, k): m for l, k, m in space.sites}
 
 
-def corp_like(space, params, budget):
+def uniform_counts(space, params, budget):
+    """Per-site numbers of removed units, as uniform as possible, whose removed parameters match `budget` to within half
+    a unit: every site gets floor(f * n_s) with f = budget / sum(params); the leftover is given, one unit at a time, to the
+    sites with the largest fractional parts while that brings the total closer to the budget. All uniform methods
+    (CORP*, TOBS-u, TOBS-self) use these counts -> identical architectures at every budget (fair comparison)."""
+    c = np.asarray(params, dtype=np.float64)
+    f = min(1.0, budget / c.sum())
+    keys = list(space.site_units)
+    n = {k: len(space.site_units[k]) for k in keys}
+    pu = {k: float(c[space.site_units[k]].mean()) for k in keys}
+    cnt = {k: int(np.floor(f * n[k])) for k in keys}
+    left = budget - sum(cnt[k] * pu[k] for k in keys)
+    for k in sorted(keys, key=lambda k: -(f * n[k] - cnt[k])):
+        if cnt[k] < n[k] and left > pu[k] / 2:
+            cnt[k] += 1; left -= pu[k]
+    for k in sorted(keys, key=lambda k: pu[k]):                  # still short (all fractional parts used): smallest units
+        while cnt[k] < n[k] and left > pu[k] / 2:
+            cnt[k] += 1; left -= pu[k]
+    return cnt
+
+
+def corp_like(space, params, budget, counts=None):
     """CORP-like: UNIFORM per-site sparsity, units ranked LOCALLY by their ridge reconstruction
-    residual energy (from kept channels) times output-weight norm. Fill: ridge."""
+    residual energy (from kept channels) times output-weight norm. Fill: ridge.
+    counts: per-site numbers of removed units (uniform_counts); default: round(f * n_s) (rounds 1-3)."""
     c = np.asarray(params, dtype=np.float64)
     frac = budget / c.sum()
     z = np.zeros(len(c))
@@ -191,7 +213,7 @@ def corp_like(space, params, budget):
             resid = S[own][:, own] - S[own][:, Kc] @ Th            # conditional covariance
             Wo = Wout[:, u.start:u.end].detach().float()
             scores.append(torch.trace(Wo @ resid @ Wo.T).item())
-        n_rm = int(round(frac * len(uis)))
+        n_rm = int(counts[key]) if counts is not None else int(round(frac * len(uis)))
         for j in np.argsort(scores)[:n_rm]:
             z[uis[j]] = 1
     return z

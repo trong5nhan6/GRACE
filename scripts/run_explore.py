@@ -16,6 +16,11 @@ run_grace.py, so the numbers merge with the earlier GRACE / SOTA tables (scripts
   tobs:u | tobs:ma           TOBS, target-aware structured OBS (grace/explore.py): block by block, choose the units whose
                              removal the closed-form compensation recovers best (student input, teacher target); per-site
                              counts uniform (u) or from the GRACE-MA allocation (ma; run ma:-1 first)
+  tobs:g | gn | gc | gho     TOBS with a global allocation (knapsack on per-site compensated error curves of the unpruned
+                             model): g = weighted OBS fit (round 3), gn = no sensitivity, gc = plain fit scored by the
+                             embedding sensitivity, gho = same scored on held-out images (split G)
+  tobs options               ':l<lam>' ridge of that run (e.g. tobs:u:l0.01), ':self' own-output target (ZipLM/OBC-style
+                             ablation, e.g. tobs:u:self)
   any spec + ':w'            decision-aware least squares (token sensitivity of the embedding x image margin weights), e.g.
                              mar:-1:w, tobs:u:w
 --post: post-processing evaluated on top of every selection at every budget (no new selection):
@@ -30,7 +35,7 @@ Outputs in <out_root>/<dataset>/<model>/: results.json (same format as run_grace
 import argparse, json, os, sys, time
 import numpy as np, torch, timm
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
-from grace import (UnitSpace2, unit_costs, solve_budget, decision_slack, margin_weights, corp_like, ziplm_like,
+from grace import (UnitSpace2, unit_costs, solve_budget, decision_slack, margin_weights, corp_like, uniform_counts, ziplm_like,
                    ziplm_orders, export_pruned, embed)
 from grace.data import load_cache, Batches
 from grace.evalkit import make_splits, Reference
@@ -72,6 +77,9 @@ ap.add_argument('--workers', type=int, default=2)
 ap.add_argument('--pretrained', type=int, default=1)
 ap.add_argument('--img_size', type=int, default=0)
 ap.add_argument('--max_imgs', type=int, default=0, help='debug / local pilots')
+ap.add_argument('--match', type=int, default=1, help='1: uniform methods (corp, tobs:u) remove exactly the budget, with '
+                'identical per-site counts (grace.prune.uniform_counts); 0: per-site rounding of rounds 1-3')
+ap.add_argument('--bench', type=int, default=0, help='1: export every distinct pruned architecture and measure its speed')
 args = ap.parse_args()
 
 tag = args.model.replace('/', '_') + (f'__seed{args.split_seed}' if args.split_seed else '')
@@ -85,8 +93,9 @@ def name_of(spec):
     if p[0] == 'corpi': return f'CORP-like (interleaved RF{w})'
     if p[0] == 'tobs':
         lam = [x for x in p[2:] if x.startswith('l')]
-        alloc = {'u': 'uniform', 'ma': 'MA allocation', 'g': 'global', 'gn': 'global, no sensitivity'}[p[1]]
-        return (f'TOBS ({alloc}{w}'
+        alloc = {'u': 'uniform', 'ma': 'MA allocation', 'g': 'global', 'gn': 'global, no sensitivity',
+                 'gc': 'global, consistent', 'gho': 'global, held-out'}[p[1]]
+        return (f'TOBS ({alloc}{w}' + (', own-output target' if 'self' in p[2:] else '')
                 + (f', lam={float(lam[0][1:]):g}' if lam else '') + ')')
     d = float(p[1]); base = {'grace': 'GRACE', 'ma': 'GRACE-MA', 'mar': 'GRACE-MA (interleaved RF)', 'gr': 'GRACE (interleaved RF)'}[p[0]]
     if p[0] in ('mar', 'gr'):
@@ -108,7 +117,7 @@ if os.path.exists(os.path.join(OUT, 'results.json')):     # finished run: add th
         mk = os.path.join(OUT, 'explore_masks.npz')
         if not (os.path.exists(mk) and any(k.startswith('GRACE-MA (unconstrained)@') for k in np.load(mk).files)):
             need.append('ma:-1')
-    if not need:
+    if not need and not (args.bench and not old.get('speed')):
         print('already done (all requested methods present):', OUT); sys.exit(0)
     os.replace(os.path.join(OUT, 'results.json'), os.path.join(OUT, 'partial.json'))     # -> resumed below
     if os.path.exists(os.path.join(OUT, 'explore_masks.npz')):
@@ -180,7 +189,7 @@ E_SUB = E['A'][:args.ma_imgs].to(dev)
 
 R = dict(args=vars(args), model=args.model, seed=args.split_seed, dataset=args.dataset, total_params=TOT, full=dict(C=FULL),
          splits={s: len(i) for s, i in SPL.items()}, tightness=[], budgets={str(b): {} for b in BUDGETS},
-         curve=[], ltt={}, coverage={}, export=[], time_s={})
+         curve=[], ltt={}, coverage={}, export=[], time_s={}, tobs_curves={}, speed={})
 MASKS = {}
 PARTIAL = os.path.join(OUT, 'partial.json')
 DONE = set()
@@ -189,6 +198,7 @@ if os.path.exists(PARTIAL):            # resume an interrupted / crashed run: fi
     for b, d in old['budgets'].items():
         R['budgets'].setdefault(b, {}).update(d)
     R['time_s'].update(old.get('time_s', {})); DONE = set(old.get('time_s', {}))
+    R['tobs_curves'].update(old.get('tobs_curves', {})); R['speed'].update(old.get('speed', {}))
     if os.path.exists(os.path.join(OUT, 'partial_masks.npz')):
         MASKS.update({k: v for k, v in np.load(os.path.join(OUT, 'partial_masks.npz')).items()})
     if any(m.startswith('tobs:ma') for m in args.methods.split(',')) and not any(k.startswith('GRACE-MA (unconstrained)@') for k in MASKS):
@@ -230,24 +240,29 @@ INTERLEAVED = ('mar', 'gr', 'corpi', 'tobs')
 
 
 _CURVES = {}
-def tobs_global_counts(src, b):
+def tobs_global_counts(src, b, lam):
     """TOBS-global: per-site compensated error curves (pass 1, unpruned model), allocation by a multiple-choice
     knapsack:  min sum_s E_s(n_s)  s.t.  removed params >= b * total.  'g': curves in embedding units (token
     sensitivity weighted rows x block sensitivity), 'gn': raw residual-stream error (ablation)."""
-    if src not in _CURVES:
+    ck = (src, lam)
+    if ck not in _CURVES:
         t0 = time.time()
-        if src == 'g':
+        if src == 'gn':
+            _CURVES[ck] = tobs_curves(FULLM, sp.site_units, sp.units, xa(), amp, lam=lam)
+        else:
             if 'raw' not in _TOKW:
                 _TOKW['raw'] = decision_token_weights(FULLM, xa(), amp, k=args.dw_k, raw=True)
             raw = _TOKW['raw']
             tw = {q: a / a.mean() for q, a in raw.items()}
             sc = {q: float(a.mean()) for q, a in raw.items()}
-            _CURVES[src] = tobs_curves(FULLM, sp.site_units, sp.units, xa(), amp, lam=args.rf_lam, tok_w=tw, scale=sc)
+            ho = Batches(X8, SPL['G'], args.cost_bs, cfg, dev) if src == 'gho' else None
+            _CURVES[ck] = tobs_curves(FULLM, sp.site_units, sp.units, xa(), amp, lam=lam, tok_w=tw, scale=sc,
+                                       fit='weighted' if src == 'g' else 'plain', score_batches=ho)
             say('  block sensitivities (mlp, relative to block 0): ' + ' '.join(f'{sc[(l, "mlp")] / sc[(0, "mlp")]:.2g}' for l in range(len(model.blocks))))
-        else:
-            _CURVES[src] = tobs_curves(FULLM, sp.site_units, sp.units, xa(), amp, lam=args.rf_lam)
-        say(f'  TOBS-global pass 1 ({src}): {time.time()-t0:.0f}s')
-    cur = _CURVES[src]
+        R['tobs_curves'][f'{src}_l{lam:g}'] = {f'{k[0]}_{k[1]}': [float(v) for v in c] for k, (_, c) in _CURVES[ck].items()}
+        say(f'  TOBS-global pass 1 ({src}): {time.time()-t0:.0f}s | error of removing a whole sublayer, last 4 blocks: '
+            + ' '.join(f'{k[0]}{k[1][0]}:{c[-1]:.3g}' for k, (_, c) in _CURVES[ck].items() if k[0] >= len(model.blocks) - 4))
+    cur = _CURVES[ck]
     keys = list(cur)
     errs = [cur[k][1] for k in keys]
     pars = [np.concatenate([[0.0], np.cumsum(P[cur[k][0]])]) for k in keys]
@@ -261,18 +276,20 @@ def tobs_global_counts(src, b):
 def run_tobs(spec, name, weighted):
     p = spec.split(':'); src = p[1]
     lam = next((float(x[1:]) for x in p[2:] if x.startswith('l')), args.rf_lam)
+    target = 'self' if 'self' in p[2:] else 'full'
     for b in BUDGETS:
-        if src in ('g', 'gn'):
-            counts = tobs_global_counts(src, b)
+        if src in ('g', 'gn', 'gc', 'gho'):
+            counts = tobs_global_counts(src, b, lam)
         elif src == 'u':
-            counts = {key: int(round(b * len(uis))) for key, uis in sp.site_units.items()}
+            counts = (uniform_counts(sp, P, b * TOT) if args.match else
+                      {key: int(round(b * len(uis))) for key, uis in sp.site_units.items()})
         else:
             zz = MASKS.get(f'GRACE-MA (unconstrained)@{b}')
             if zz is None:
                 say(f'  {name}: no GRACE-MA mask at {b} (run ma:-1 before it) -> skipped'); continue
             counts = {key: int(zz[uis].sum()) for key, uis in sp.site_units.items()}
         SNAP.restore(); work = clean_copy(model)
-        z = tobs_prune(work, FULLM, sp.site_units, sp.units, counts, xa(), amp, lam=lam, **DW(weighted))
+        z = tobs_prune(work, FULLM, sp.site_units, sp.units, counts, xa(), amp, lam=lam, target=target, **DW(weighted))
         MASKS[f'{name}@{b}'] = z.astype(np.int8)
         m, _ = REF.evaluate(lambda s: emb_model(work, s), gallery_compressed=GAL_C); m['removed'] = float(P @ z / TOT)
         report(b, name, m)
@@ -295,7 +312,8 @@ for spec in SPECS:
     elif kind in ('corp', 'ziplm'):
         ZORD = ziplm_orders(sp, P) if kind == 'ziplm' else None
         for b in BUDGETS:
-            z = corp_like(sp, P, b * TOT) if kind == 'corp' else ziplm_like(sp, P, b * TOT, ZORD)
+            z = (corp_like(sp, P, b * TOT, counts=uniform_counts(sp, P, b * TOT) if args.match else None) if kind == 'corp'
+                 else ziplm_like(sp, P, b * TOT, ZORD))
             finalize(spec, name, b, z)
     else:
         p = spec.split(':'); sd = float(p[1]) if len(p) > 1 and p[1] != 'w' else -1.0
@@ -328,6 +346,49 @@ for spec in SPECS:
     json.dump(R, open(PARTIAL, 'w'), indent=1)                                  # survives a time-limit kill / crash
     np.savez_compressed(os.path.join(OUT, 'partial_masks.npz'), **MASKS)
 sp.set_stats(STATS0)
+
+
+@torch.no_grad()
+def bench():
+    """physically pruned models (grace/export.py): every distinct architecture among the masks (methods with the same
+    per-site counts share one), images/s at batch 64 and latency at batch 1, fp16 on the GPU. Weight VALUES do not
+    change the speed, so the exported masked model stands for every method with that architecture."""
+    from grace import export_pruned
+    xs = next(iter(xl('C', 64)))
+    def run(m, x, reps):
+        with amp():
+            for _ in range(5): embed(m, x)
+            if dev == 'cuda': torch.cuda.synchronize()
+            t0 = time.time()
+            for _ in range(reps): embed(m, x)
+            if dev == 'cuda': torch.cuda.synchronize()
+        return (time.time() - t0) / reps
+    def measure(m):
+        t64 = min(run(m, xs, 10) for _ in range(3)); t1 = min(run(m, xs[:1], 30) for _ in range(3))
+        return dict(img_per_s=64 / t64, latency_ms=1000 * t1, params=int(sum(q.numel() for q in m.parameters())))
+    sp.clear_mask()
+    if 'full' not in R['speed']:
+        R['speed']['full'] = measure(FULLM); say(f'  speed, full model: {R["speed"]["full"]}')
+    full = R['speed']['full']
+    for key, zz in sorted(MASKS.items()):
+        name, b = key.rsplit('@', 1)
+        sig = tuple(int(zz[uis].sum()) for uis in sp.site_units.values())
+        arch = 'b' + b + '_' + str(abs(hash(sig)) % 10 ** 8)
+        if arch not in R['speed']:
+            sp.set_stats(STATS0); pm = export_pruned(sp, zz.astype(np.float64))
+            e = measure(pm); e.update(budget=float(b), removed=float(P @ zz / TOT), methods=[])
+            e['speedup'] = e['img_per_s'] / full['img_per_s']; e['latency_speedup'] = full['latency_ms'] / e['latency_ms']
+            R['speed'][arch] = e; del pm
+            say(f'  speed {name} @ {b}: {e["img_per_s"]:.0f} img/s (x{e["speedup"]:.2f}), batch-1 latency '
+                f'{e["latency_ms"]:.2f} ms (x{e["latency_speedup"]:.2f}), {e["params"]/1e6:.1f}M params')
+        if name not in R['speed'][arch]['methods']:
+            R['speed'][arch]['methods'].append(name)
+    if dev == 'cuda':
+        torch.cuda.empty_cache()
+
+
+if args.bench:
+    say('=== speed of the pruned architectures'); t0 = time.time(); bench(); say(f'  speed: {time.time()-t0:.0f}s')
 
 say('=== summary at equal budgets (split C)        removed  r_agree  p_agree      R@1    20-NN   drift')
 for b in BUDGETS:
