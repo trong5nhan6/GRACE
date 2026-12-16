@@ -59,6 +59,7 @@ notebooks/kaggle_round4_core.ipynb  vòng 4, track 1 (Kaggle 2×T4): thiết k�
 notebooks/kaggle_round4_cv.ipynb    vòng 4, track 2 (Kaggle 2×T4): như bản Colab bên dưới
 notebooks/colab_round4_cv.ipynb     vòng 4, track 2 (Colab 1×T4): đường cong lỗi sau bù đo ngoài mẫu (TOBS-gho) / nhất quán (TOBS-gc) cho phân bổ toàn cục
 notebooks/kaggle_round4_method.ipynb vòng 4, ứng viên phương pháp (Kaggle 2×T4): ridge neo về trọng số pretrained, swap search, cỡ tập hiệu chỉnh, profile độ sâu
+notebooks/kaggle_round5.ipynb         vòng 5 (Kaggle 2×T4): profile độ sâu giảm dần (tobs:dec), ảnh lật làm dữ liệu hiệu chỉnh (:flip), đường cong cỡ tập hiệu chỉnh (:caln<N>), ứng viên phương pháp cuối
 notebooks/kaggle_round4_scale.ipynb vòng 4, track 3 (Kaggle 2×T4): ViT-L (CLIP-L/14, DINOv2-L/14), cùng thiết kế 2×2
 poc/              thí nghiệm CPU (toy ViT trên sklearn digits) và log kết quả (vòng 1)
 ```

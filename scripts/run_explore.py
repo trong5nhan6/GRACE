@@ -22,8 +22,10 @@ run_grace.py, so the numbers merge with the earlier GRACE / SOTA tables (scripts
   tobs options               ':l<lam>' ridge of that run (e.g. tobs:u:l0.01), ':self' own-output target (ZipLM/OBC-style
                              ablation, e.g. tobs:u:self), ':anc' ridge towards the PRETRAINED weights instead of zero,
                              ':swap<k>' exact swap local search after the greedy (<= k exchanges per site), ':calAB'
-                             calibrate on splits A + B (diagnostic: estimation error); tobs:inc / tobs:dec = SlimGPT-style
-                             depth profile (deeper blocks pruned more / less), same total
+                             calibrate on splits A + B (diagnostic: estimation error), ':caln<N>' the first N images of A + B,
+                             ':flip' add the horizontal flip of every calibration image (label-free, 2x rows);
+                             tobs:inc / tobs:dec = SlimGPT-style depth profile (deeper blocks pruned more / less), same
+                             total, slope 0.3 (tobs:dec0.15 = slope 0.15)
   any spec + ':w'            decision-aware least squares (token sensitivity of the embedding x image margin weights), e.g.
                              mar:-1:w, tobs:u:w
 --post: post-processing evaluated on top of every selection at every budget (no new selection):
@@ -35,7 +37,7 @@ run_grace.py, so the numbers merge with the earlier GRACE / SOTA tables (scripts
 --split_seed: another random split A/G/B/C (repeat the study over seeds; outputs go to <model>__seed<k>)
 Outputs in <out_root>/<dataset>/<model>/: results.json (same format as run_grace.py), log.txt, explore_masks.npz.
 """
-import argparse, json, os, sys, time
+import argparse, json, os, re, sys, time
 import numpy as np, torch, timm
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 from grace import (UnitSpace2, unit_costs, solve_budget, decision_slack, margin_weights, corp_like, uniform_counts, ziplm_like,
@@ -96,13 +98,18 @@ def name_of(spec):
     if p[0] == 'corpi': return f'CORP-like (interleaved RF{w})'
     if p[0] == 'tobs':
         lam = [x for x in p[2:] if x.startswith('l')]
-        alloc = {'u': 'uniform', 'ma': 'MA allocation', 'g': 'global', 'gn': 'global, no sensitivity',
-                 'gc': 'global, consistent', 'gho': 'global, held-out', 'inc': 'depth-increasing',
-                 'dec': 'depth-decreasing'}[p[1]]
+        dp = re.fullmatch(r'(inc|dec)([0-9.]*)', p[1])
+        if dp:
+            alloc = ('depth-increasing' if dp[1] == 'inc' else 'depth-decreasing') + (f' {float(dp[2]):g}' if dp[2] else '')
+        else:
+            alloc = {'u': 'uniform', 'ma': 'MA allocation', 'g': 'global', 'gn': 'global, no sensitivity',
+                     'gc': 'global, consistent', 'gho': 'global, held-out'}[p[1]]
         sw = [x for x in p[2:] if x.startswith('swap')]
+        cn = [x for x in p[2:] if x.startswith('caln')]
         return (f'TOBS ({alloc}{w}' + (', own-output target' if 'self' in p[2:] else '')
                 + (', anchored' if 'anc' in p[2:] else '') + (f', swap{sw[0][4:]}' if sw else '')
-                + (', calib A+B' if 'calAB' in p[2:] else '')
+                + (', calib A+B' if 'calAB' in p[2:] else '') + (f', calib {int(cn[0][4:])}' if cn else '')
+                + (', flip views' if 'flip' in p[2:] else '')
                 + (f', lam={float(lam[0][1:]):g}' if lam else '') + ')')
     d = float(p[1]); base = {'grace': 'GRACE', 'ma': 'GRACE-MA', 'mar': 'GRACE-MA (interleaved RF)', 'gr': 'GRACE (interleaved RF)'}[p[0]]
     if p[0] in ('mar', 'gr'):
@@ -293,6 +300,20 @@ def depth_counts(b, slope):
     return cnt(hi)
 
 
+class FlipBatches:
+    """calibration batches, optionally followed by their horizontal flips (label-free augmentation: twice the rows for
+    the closed-form compensation; the flipped view of an image is a plausible input of the same distribution)."""
+    def __init__(self, base, flip):
+        self.base, self.flip = base, flip
+    def __len__(self):
+        return len(self.base) * (2 if self.flip else 1)
+    def __iter__(self):
+        for x in self.base:
+            yield x
+            if self.flip:
+                yield torch.flip(x, dims=[3])
+
+
 @torch.no_grad()
 def run_tobs(spec, name, weighted):
     p = spec.split(':'); src = p[1]
@@ -300,10 +321,21 @@ def run_tobs(spec, name, weighted):
     target = 'self' if 'self' in p[2:] else 'full'
     anchor = 'anc' in p[2:]
     swap = next((int(x[4:]) for x in p[2:] if x.startswith('swap')), 0)
-    cal = (lambda: Batches(X8, np.concatenate([SPL['A'], SPL['B']]), args.cost_bs, cfg, dev)) if 'calAB' in p[2:] else xa
+    cidx = SPL['A']
+    if 'calAB' in p[2:] or any(x.startswith('caln') for x in p[2:]):
+        cidx = np.concatenate([SPL['A'], SPL['B']])
+        ncal = next((int(x[4:]) for x in p[2:] if x.startswith('caln')), len(cidx))
+        if ncal > len(cidx):
+            say(f'  {name}: only {len(cidx)} calibration images in A+B (asked {ncal})')
+        cidx = cidx[:ncal]
+    flip = 'flip' in p[2:]
+    cal = lambda: FlipBatches(Batches(X8, cidx, args.cost_bs, cfg, dev), flip)
+    say(f'  calibration: {len(cidx)} images' + (' x 2 (horizontal flips)' if flip else ''))
+    dp = re.fullmatch(r'(inc|dec)([0-9.]*)', src)
     for b in BUDGETS:
-        if src in ('inc', 'dec'):
-            counts = depth_counts(b, 0.3 if src == 'inc' else -0.3)
+        if dp:
+            sl = float(dp[2]) if dp[2] else 0.3
+            counts = depth_counts(b, sl if dp[1] == 'inc' else -sl)
         elif src in ('g', 'gn', 'gc', 'gho'):
             counts = tobs_global_counts(src, b, lam)
         elif src == 'u':

@@ -1,7 +1,7 @@
 """Collect GRACE runs and (optionally) SOTA runs into summary tables + figure.
   python scripts/summarize.py --out_root /kaggle/working/outputs [--sota_root /kaggle/working/outputs_sota] [--dst DIR]
 writes <dst>/summary.csv, summary.md, summary_tradeoff.png (dst defaults to out_root, or sota_root if out_root is empty)."""
-import argparse, glob, json, os, runpy
+import argparse, glob, json, os, re, runpy
 ZOO = runpy.run_path(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'grace', 'zoo.py'))['MODELS']   # no torch import
 ZORDER = {v[0]: i for i, v in enumerate(ZOO.values())}   # tables follow the zoo order (ascending backbone quality)
 
@@ -46,15 +46,15 @@ dst = a.dst or (roots(a.out_root) or roots(a.sota_root) or [(a.out_root or a.sot
 os.makedirs(dst, exist_ok=True)
 METHODS = [m for m in SHORT if any(m in d for r in runs for d in r['budgets'].values())]
 def short(m):                            # e.g. 'GRACE-MA (dev=0.1)+RF+EA' -> 'MA-dev0.1+RF+EA'
-    base, *suf = m.split('+')
+    base, *suf = re.split(r'\+(?=RF|EA|DRF)', m)    # not the '+' of 'calib A+B'
     s = SHORT.get(base) or (base.replace('GRACE-MA (interleaved RF', 'MA-iRF').replace('GRACE (interleaved RF', 'G-iRF')
                             .replace('CORP-like (interleaved RF)', 'CORP-iRF').replace('GRACE-MA (unconstrained)', 'MA-free').replace('GRACE-MA (dev=', 'MA-dev')
                             .replace('GRACE (unconstrained)', 'G-free').replace('GRACE (dev=', 'G-dev')
                             .replace(', cvar=', '-cvar')
                             .replace('TOBS (global, no sensitivity', 'TOBS-gn').replace('TOBS (global, consistent', 'TOBS-gc')
                             .replace('TOBS (global, held-out', 'TOBS-gho').replace('TOBS (global', 'TOBS-g').replace('TOBS (uniform', 'TOBS-u')
-                            .replace('TOBS (MA allocation', 'TOBS-ma').replace(', decision-aware', '-w').replace(', own-output target', '-self').replace(', anchored', '-anc').replace(', swap', '-swap').replace(', calib A+B', '-calAB')
-                            .replace('TOBS (depth-increasing', 'TOBS-inc').replace('TOBS (depth-decreasing', 'TOBS-dec').replace(', lam=', '-lam').rstrip(')'))
+                            .replace('TOBS (MA allocation', 'TOBS-ma').replace(', decision-aware', '-w').replace(', own-output target', '-self').replace(', anchored', '-anc').replace(', swap', '-swap').replace(', calib A+B', '-calAB').replace(', flip views', '-flip').replace(', calib ', '-cal')
+                            .replace('TOBS (depth-decreasing ', 'TOBS-dec').replace('TOBS (depth-increasing ', 'TOBS-inc').replace('TOBS (depth-increasing', 'TOBS-inc').replace('TOBS (depth-decreasing', 'TOBS-dec').replace(', lam=', '-lam').rstrip(')'))
     return '+'.join([s] + suf)
 for m in sorted({k for r in runs for d in r['budgets'].values() for k in d} - set(METHODS)):   # e.g. 'GRACE (dev=0.2)'
     METHODS.append(m); SHORT.setdefault(m, short(m))
