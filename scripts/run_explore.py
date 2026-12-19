@@ -6,6 +6,10 @@ run_grace.py, so the numbers merge with the earlier GRACE / SOTA tables (scripts
 
 --methods (comma-separated):
   corp, ziplm                one-shot references (CORP-like, ZipLM-like, statistics of the full model)
+  flap                       FLAP (AAAI 2024) in its default AL-MM setting, after the official code (grace.prune.flap_almm):
+                             fluctuation metric standardised per layer, global removal, bias compensation (mean fill)
+  corp|ziplm|flap ':n<N>'    that method's statistics AND its re-fitting (+RF) use the first N images of splits A + B
+                             (equal calibration data for every method, e.g. corp:n2500 vs tobs:u:caln2500)
   grace:D[:cvarA]            GRACE path (re-linearised + re-calibrated) with trust region site_dev = D (-1 = unconstrained,
                              the original GRACE), optionally minimising CVaR_A of the per-image load instead of the mean
   ma:D                       GRACE-MA: measured-drift allocation across sites (grace/explore.py), trust region D
@@ -41,6 +45,7 @@ import argparse, json, os, re, sys, time
 import numpy as np, torch, timm
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 from grace import (UnitSpace2, unit_costs, solve_budget, decision_slack, margin_weights, corp_like, uniform_counts, ziplm_like,
+                   flap_almm, flap_stats,
                    ziplm_orders, export_pruned, embed)
 from grace.data import load_cache, Batches
 from grace.evalkit import make_splits, Reference
@@ -90,10 +95,21 @@ args = ap.parse_args()
 tag = args.model.replace('/', '_') + (f'__seed{args.split_seed}' if args.split_seed else '')
 OUT = os.path.join(args.out_root, args.dataset, tag)
 os.makedirs(OUT, exist_ok=True)
+def spec_n(spec):
+    """':n<N>' option of corp / ziplm / flap: calibration on the first N images of splits A + B (0 = split A)."""
+    p = spec.split(':')
+    if p[0] not in ('corp', 'ziplm', 'flap'):
+        return 0
+    return next((int(x[1:]) for x in p[1:] if re.fullmatch(r'n[0-9]+', x)), 0)
+
+
 def name_of(spec):
     p = spec.split(':')
-    if p[0] == 'corp': return 'CORP-like (local uniform, ridge)'
-    if p[0] == 'ziplm': return 'ZipLM-like (local OBS, global, ridge)'
+    nc = spec_n(spec)
+    cn = f', calib {nc}' if nc else ''
+    if p[0] == 'corp': return f'CORP-like (local uniform, ridge{cn})'
+    if p[0] == 'ziplm': return f'ZipLM-like (local OBS, global, ridge{cn})'
+    if p[0] == 'flap': return f'FLAP (AL-MM, bias compensation{cn})'
     w = ', decision-aware' if 'w' in p[2:] else ''
     if p[0] == 'corpi': return f'CORP-like (interleaved RF{w})'
     if p[0] == 'tobs':
@@ -161,7 +177,7 @@ Y = {s: LAB[torch.as_tensor(i)] for s, i in SPL.items()}
 n_eval_cls = len(cache['classes']) - len(cache['classes']) // 2
 say(f'{args.model} on {args.dataset}: A {len(SPL["A"])} G {len(SPL["G"])} C {len(SPL["C"])} | methods {args.methods} | post {POST} | {dev}')
 xl = lambda s, bs=args.bs: Batches(X8, SPL[s], bs, cfg, dev)
-xa = lambda: Batches(X8, SPL['A'], args.cost_bs, cfg, dev)
+xa = XA0 = lambda: Batches(X8, SPL['A'], args.cost_bs, cfg, dev)
 
 sp = UnitSpace2(model, n_mlp_groups=args.groups)
 if args.fast_stats:
@@ -224,22 +240,26 @@ def report(b, name, m):
     say(ROW % (name, 100 * m['removed'], m['r_agree'], m['p_agree'], m['R1'], m['knn'], m['drift']))
 
 
-def finalize(spec, name, b, z):
-    """evaluate the selection z (current statistics) and every post-processing of it."""
+def finalize(spec, name, b, z, fill='ridge', post_stats=None):
+    """evaluate the selection z (current statistics, compensation `fill`) and every post-processing of it
+    (the re-fittings always start from the ridge-compensated selection, as for every other method)."""
     MASKS[f'{name}@{b}'] = z.astype(np.int8)
     removed = float(P @ z / TOT)
-    fn = lambda s: emb(s, z)
+    fn = lambda s: emb(s, z, fill)
     m, _ = REF.evaluate(fn, gallery_compressed=GAL_C); m['removed'] = removed; report(b, name, m)
     if 'ea' in POST:
         M = fit_alignment(emb('A', z), E['A'], args.ea_lam)
         m, _ = REF.evaluate(lambda s: apply_alignment(fn(s), M), gallery_compressed=GAL_C)
         m['removed'] = removed - D * D / TOT; report(b, name + '+EA', m)
+    if post_stats is not None:
+        sp.set_stats(post_stats)
     for post, tgt, lab, allowed, wt in (('rf', 'full', '+RF', RF_FOR, False), ('rfs', 'self', '+RFself', RFS_FOR, False),
                                         ('drf', 'full', '+DRF', RF_FOR, True)):
         if post not in POST or spec not in allowed or spec.split(':')[0] in INTERLEAVED:
             continue
         t0 = time.time()
         sp.set_mask(z, 'ridge'); refit_masked(sp, FULLM, xa(), amp, lam=args.rf_lam, target=tgt, **DW(wt)); sp.clear_mask()
+        fn = lambda s: emb(s, z)
         m, _ = REF.evaluate(fn, gallery_compressed=GAL_C); m['removed'] = removed
         report(b, name + lab, m)
         if 'ea' in POST:
@@ -365,8 +385,21 @@ for spec in SPECS:
         say(f'=== {name}: done in an earlier run, skipped'); continue
     say(f'=== {name}')
     sp.set_stats(STATS0); SNAP.restore()
+    ncal = spec_n(spec)
+    if ncal:                                       # this method's statistics and re-fitting on N images of A + B
+        CAL_IDX = np.concatenate([SPL['A'], SPL['B']])[:ncal]
+        xa = lambda: Batches(X8, CAL_IDX, args.cost_bs, cfg, dev)
+        with torch.no_grad(), amp():
+            sp.record_stats(xa(), dev)
+        say(f'  calibration: {len(CAL_IDX)} images (statistics and re-fitting)')
     weighted = 'w' in spec.split(':')[2:]
-    if kind == 'tobs':
+    if kind == 'flap':
+        stats = sp.get_stats()
+        for b in BUDGETS:
+            sp.set_stats(stats); z = flap_almm(sp, P, b * TOT)
+            sp.set_stats(flap_stats(stats)); finalize(spec, name, b, z, fill='mean', post_stats=stats)
+        sp.set_stats(stats)
+    elif kind == 'tobs':
         run_tobs(spec, name, weighted)
     elif kind in ('corp', 'ziplm'):
         ZORD = ziplm_orders(sp, P) if kind == 'ziplm' else None
@@ -399,7 +432,7 @@ for spec in SPECS:
             if any(abs(frac - b) < 1e-6 for b in BUDGETS):
                 finalize(spec, name, frac, z)
             say(f'  stage {i+1}/{len(grid)} {100*float(P @ z / TOT):.1f}% removed')
-    SNAP.restore()
+    SNAP.restore(); xa = XA0
     R['time_s'][name] = time.time() - t0
     say(f'  {name}: {R["time_s"][name]/60:.1f} min')
     json.dump(R, open(PARTIAL, 'w'), indent=1)                                  # survives a time-limit kill / crash

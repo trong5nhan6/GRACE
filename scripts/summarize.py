@@ -51,6 +51,7 @@ def short(m):                            # e.g. 'GRACE-MA (dev=0.1)+RF+EA' -> 'M
                             .replace('CORP-like (interleaved RF)', 'CORP-iRF').replace('GRACE-MA (unconstrained)', 'MA-free').replace('GRACE-MA (dev=', 'MA-dev')
                             .replace('GRACE (unconstrained)', 'G-free').replace('GRACE (dev=', 'G-dev')
                             .replace(', cvar=', '-cvar')
+                            .replace('CORP-like (local uniform, ridge', 'CORP*').replace('ZipLM-like (local OBS, global, ridge', 'ZipLM*').replace('FLAP (AL-MM, bias compensation', 'FLAP')
                             .replace('TOBS (global, no sensitivity', 'TOBS-gn').replace('TOBS (global, consistent', 'TOBS-gc')
                             .replace('TOBS (global, held-out', 'TOBS-gho').replace('TOBS (global', 'TOBS-g').replace('TOBS (uniform', 'TOBS-u')
                             .replace('TOBS (MA allocation', 'TOBS-ma').replace(', decision-aware', '-w').replace(', own-output target', '-self').replace(', anchored', '-anc').replace(', swap', '-swap').replace(', calib A+B', '-calAB').replace(', flip views', '-flip').replace(', calib ', '-cal')

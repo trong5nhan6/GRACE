@@ -238,6 +238,40 @@ def flap_like(space, params, budget):
     return greedy_by_score(score, params, budget)
 
 
+def flap_almm(space, params, budget):
+    """FLAP (An et al., AAAI 2024), the paper's default 'AL-MM' setting, following its official code (prune_flap):
+    per input channel c of attn.proj / mlp.fc2 the fluctuation metric  Var(a_c) * ||W[:, c]||^2  with Var taken around the
+    channel's mean over ALL tokens and images (WIFV); the metric is standardised PER LAYER within each structure type
+    (heads / MLP), a unit's score is the mean over its channels (heads: as in FLAP; MLP: our unit is a group of neurons,
+    the same granularity every method here uses), and units are removed globally in increasing score, each charged its
+    parameters (FLAP's compression weights), until the budget is met (within half a unit). Compensation: FLAP's bias term,
+    i.e. removed channels replaced by their mean over all tokens -> evaluate with fill='mean' and flap_stats()."""
+    mods = _site_modules(space)
+    per = {}
+    for key, uis in space.site_units.items():
+        mu = space.means[key]                                        # (N_tok, C), per-position means
+        var = space.cov[key].diagonal() + ((mu - mu.mean(0, keepdim=True)) ** 2).mean(0)
+        ch = (var.clamp_min(0) * (mods[key].weight.detach().float() ** 2).sum(0)).double().cpu()
+        ch = (ch - ch.mean()) / (ch.std() + 1e-12)                   # per layer, per structure type
+        per[key] = np.array([float(ch[space.units[u].start:space.units[u].end].mean()) for u in uis])
+    score = np.zeros(len(space.units))
+    for key, uis in space.site_units.items():
+        score[np.asarray(uis)] = per[key]
+    c = np.asarray(params, dtype=np.float64)
+    z, tot = np.zeros(len(c)), 0.0
+    for u in np.argsort(score, kind='stable'):
+        if tot + c[u] / 2 > budget:
+            break
+        z[u], tot = 1, tot + c[u]
+    return z
+
+
+def flap_stats(stats):
+    """statistics for FLAP's bias compensation: every position gets the channel mean over all tokens."""
+    means, cov = stats
+    return {k: v.mean(0, keepdim=True).expand_as(v).contiguous() for k, v in means.items()}, dict(cov)
+
+
 @torch.no_grad()
 def mask_tuning_scales(space, z, eps=1e-6):
     """Least-squares mask tuning (Kwon et al. 2022, label-free form): for each site, rescale the

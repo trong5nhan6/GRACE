@@ -24,6 +24,7 @@ Cho một vision backbone ViT (DeiT, ViT, CLIP, SigLIP2, DINOv2/v3) và một í
 | `Global-1st (ridge, no margin)` | knapsack toàn cục, chi phí có bù, không trọng số margin | ridge |
 | `Kwon-like` | Fisher của mask (dạng không nhãn), tham lam theo importance/tham số; least-squares mask tuning (Kwon et al., NeurIPS 2022) | scale các đơn vị còn giữ |
 | `FLAP-like` | fluctuation Var(a)·‖W‖², chuẩn hóa theo loại cấu trúc, toàn cục (An et al., AAAI 2024) | mean (bù bias) |
+| `FLAP` (`flap`) | FLAP thiết lập mặc định AL-MM theo code gốc: fluctuation chuẩn hóa theo từng lớp, xóa toàn cục (run_explore.py) | mean gộp mọi token (bù bias của FLAP) |
 | `CORP-like` | xếp hạng cục bộ trong từng layer, sparsity đều | ridge |
 | `ZipLM-like` | thứ tự cắt OBS cấu trúc trong từng layer + phân bổ toàn cục theo lỗi cục bộ (Kurtic et al., NeurIPS 2023) | ridge (= cập nhật OBS) |
 | `GRACE one-shot` | GRACE không tái tuyến tính hóa | ridge |
@@ -60,6 +61,8 @@ notebooks/kaggle_round4_cv.ipynb    vòng 4, track 2 (Kaggle 2×T4): như bản 
 notebooks/colab_round4_cv.ipynb     vòng 4, track 2 (Colab 1×T4): đường cong lỗi sau bù đo ngoài mẫu (TOBS-gho) / nhất quán (TOBS-gc) cho phân bổ toàn cục
 notebooks/kaggle_round4_method.ipynb vòng 4, ứng viên phương pháp (Kaggle 2×T4): ridge neo về trọng số pretrained, swap search, cỡ tập hiệu chỉnh, profile độ sâu
 notebooks/kaggle_round5.ipynb         vòng 5 (Kaggle 2×T4): profile độ sâu giảm dần (tobs:dec), ảnh lật làm dữ liệu hiệu chỉnh (:flip), đường cong cỡ tập hiệu chỉnh (:caln<N>), ứng viên phương pháp cuối
+notebooks/kaggle_round6.ipynb         vòng 6 (Kaggle 2×T4): so sánh công bằng cùng 2500 ảnh hiệu chỉnh cho mọi phương pháp (:n<N>) + FLAP (AAAI 2024, AL-MM theo code gốc)
+notebooks/kaggle_round6_scale.ipynb   vòng 6 (Kaggle 2×T4): ViT-L (CLIP-L/14, DINOv2-L/14) với phương pháp cuối, CORP*+RF và FLAP, cùng 2500 ảnh
 notebooks/kaggle_round4_scale.ipynb vòng 4, track 3 (Kaggle 2×T4): ViT-L (CLIP-L/14, DINOv2-L/14), cùng thiết kế 2×2
 poc/              thí nghiệm CPU (toy ViT trên sklearn digits) và log kết quả (vòng 1)
 ```
